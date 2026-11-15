@@ -350,6 +350,51 @@ select is((select count(*) from public.seller_interest_requests
           2::bigint,'S1 positive control: both distinct synthetic requests persist');
 rollback to savepoint s1_distinct_rightmost_hops;
 
+-- S1 diagnostic: a denied 11th request from one synthetic IP must not
+-- consume the link or campaign buckets. This is rollback-only SQL behavior,
+-- not trusted-edge attribution, RPC access remediation, or a hosted test.
+savepoint s1_ip_cap_no_downstream_charge;
+reset role;
+insert into pg_temp.test_values(label,value)
+select 's1-ip-cap-before', jsonb_build_object(
+  'link', (select coalesce(sum(attempts),0)::bigint from public.seller_request_limits
+           where bucket='link:'||(select l.id::text from public.campaign_seller_links l
+             where l.opaque_token_hash=encode(extensions.digest(pg_temp.token(),'sha256'),'hex'))),
+  'campaign', (select coalesce(sum(attempts),0)::bigint from public.seller_request_limits
+               where bucket='campaign:'||pg_temp.id('campaign-main')::text)
+);
+select set_config('request.headers','{"x-forwarded-for":"203.0.113.81"}',true);
+set local role anon;
+select public.submit_seller_interest_request(
+  pg_temp.token(),pg_temp.id('s1-ip-cap-'||n),
+  jsonb_build_object('name','Synthetic cap '||n,'email','ip-cap@example.test','contact','email','quantity',1)
+) from generate_series(1,11)n;
+reset role;
+select is(
+  (select coalesce(sum(attempts),0)::bigint from public.seller_request_limits
+   where bucket='ip:'||encode(extensions.digest('203.0.113.81','sha256'),'hex')),
+  11::bigint,'S1 cap: all eleven unique requests charge the IP bucket'
+);
+select is(
+  (select count(*) from public.seller_interest_requests where submission_key in
+    (select pg_temp.id('s1-ip-cap-'||n) from generate_series(1,11)n)),
+  10::bigint,'S1 cap: only ten of eleven new requests persist'
+);
+select is(
+  (select coalesce(sum(attempts),0)::bigint from public.seller_request_limits
+   where bucket='link:'||(select l.id::text from public.campaign_seller_links l
+     where l.opaque_token_hash=encode(extensions.digest(pg_temp.token(),'sha256'),'hex')))
+   - (select (value->>'link')::bigint from pg_temp.test_values where label='s1-ip-cap-before'),
+  10::bigint,'S1 cap: rejected eleventh IP request does not charge link bucket'
+);
+select is(
+  (select coalesce(sum(attempts),0)::bigint from public.seller_request_limits
+   where bucket='campaign:'||pg_temp.id('campaign-main')::text)
+   - (select (value->>'campaign')::bigint from pg_temp.test_values where label='s1-ip-cap-before'),
+  10::bigint,'S1 cap: rejected eleventh IP request does not charge campaign bucket'
+);
+rollback to savepoint s1_ip_cap_no_downstream_charge;
+
 -- Limits are durable and atomic even if the caller changes idempotency keys.
 reset role;
 select set_config('request.headers','{"x-forwarded-for":"192.0.2.1"}',true);
