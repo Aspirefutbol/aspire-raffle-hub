@@ -98,17 +98,17 @@ export async function startAttachedStripeTestCalendarCheckout(
       throw new Error("Calendar checkout attachment did not reconcile.");
     }
   } catch {
-    // Do not leak a usable, unattached checkout URL. A Stripe failure leaves
-    // the local HELD reservation to expire normally; never release on a timer
-    // or a browser redirect without independently verified Stripe state.
-    try {
-      await expireOrphanedCalendarTestSession(session.id, reservation.id, config);
-    } catch {
-      throw new Error(
-        "TEST checkout attachment failed and orphan cleanup is unverified; manual review required.",
-      );
-    }
-    throw new Error("TEST checkout attachment failed; Stripe session expired safely.");
+    // A rejected response is not proof that attachment did not commit.
+    // Expiring here could invalidate a session already associated with a
+    // CHECKOUT_PENDING reservation after a lost database response.
+    //
+    // Never expose the checkout URL on an ambiguous outcome. A trusted
+    // caller must re-read the authoritative reservation/session association
+    // before invoking expireOrphanedCalendarTestSession, and must not release
+    // inventory on this catch path.
+    throw new Error(
+      "TEST checkout attachment outcome is uncertain; reconcile authoritative reservation state before orphan cleanup.",
+    );
   }
 
   return session;
