@@ -10,8 +10,10 @@ import {
  * The returned Stripe URL MUST NOT reach a browser until an authorized
  * trusted database transaction has attached the exact session to the held
  * reservation. The attachment callback is not an exposed RPC or public API.
- * A failed attachment immediately attempts to expire the orphan at Stripe
- * instead of leaving an untracked payment URL in circulation.
+ * An ambiguous attachment result must NOT expire Stripe's session: the
+ * database may have committed before a response was lost. The caller must
+ * reconcile authoritative database state before performing separate cleanup.
+ * No checkout URL is returned on uncertainty.
  */
 export type AttachedCalendarTestCheckout = {
   id: string;
