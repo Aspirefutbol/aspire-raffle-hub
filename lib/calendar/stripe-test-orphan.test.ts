@@ -67,26 +67,20 @@ describe("Stripe TEST calendar attachment and orphan recovery", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it("expires an orphan at Stripe when the private database attachment rejects", async () => {
-    const request = vi.fn<typeof fetch>(async (url, options) => {
-      if (options?.method === "POST" && String(url).endsWith("/expire")) {
-        return response(expired);
-      }
-      return response(checkout);
-    });
-    const attach = vi.fn(async () => { throw new Error("SENSITIVE_DATABASE_DETAIL"); });
+  it("never expires a possibly committed session after a lost database response", async () => {
+    const request = vi.fn<typeof fetch>(async (url) =>
+      response(String(url).endsWith("/expire") ? expired : checkout));
+    // The database may have committed before the response was lost.
+    const attach = vi.fn(async () => { throw new Error("CONNECTION_LOST_AFTER_COMMIT"); });
     await expect(startAttachedStripeTestCalendarCheckout(
       reservation, { ...config, request }, attach,
-    )).rejects.toThrow("TEST checkout attachment failed; Stripe session expired safely.");
-    expect(request).toHaveBeenCalledTimes(2);
-    const [url, options] = request.mock.calls[1]!;
-    expect(url).toBe("https://api.stripe.com/v1/checkout/sessions/" + checkout.id + "/expire");
-    expect(options?.method).toBe("POST");
-    expect(new Headers(options?.headers).get("Authorization")).toBe(
-      "Bearer sk_test_synthetic_only");
+    )).rejects.toThrow(/reconcile authoritative reservation state/);
+    expect(attach).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(String(request.mock.calls[0]?.[0])).toBe("https://api.stripe.com/v1/checkout/sessions");
   });
 
-  it("fails closed on a mismatched attachment result and never returns checkout URL", async () => {
+  it("fails closed on a mismatched attachment without expiring or returning checkout URL", async () => {
     const request = vi.fn<typeof fetch>(async (url) =>
       response(String(url).endsWith("/expire") ? expired : checkout));
     await expect(startAttachedStripeTestCalendarCheckout(
@@ -96,19 +90,17 @@ describe("Stripe TEST calendar attachment and orphan recovery", () => {
         checkout_session_id: "cs_test_wrong_session",
         status: "CHECKOUT_PENDING",
       }),
-    )).rejects.toThrow(/expired safely/);
-    expect(request).toHaveBeenCalledTimes(2);
+    )).rejects.toThrow(/reconcile authoritative reservation state/);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it("flags manual review if Stripe cannot confirm orphan expiry", async () => {
-    const request = vi.fn<typeof fetch>(async (url) =>
-      String(url).endsWith("/expire")
-        ? response({ error: { message: "NEVER_LOG_THIS" } }, 409)
-        : response(checkout));
-    await expect(startAttachedStripeTestCalendarCheckout(
-      reservation, { ...config, request },
-      async () => { throw new Error("do not expose database errors"); },
-    )).rejects.toThrow(/manual review required/);
+  it("requires manual review if separately established orphan expiry fails", async () => {
+    const request = vi.fn<typeof fetch>(async () =>
+      response({ error: { message: "NEVER_LOG_THIS" } }, 409));
+    await expect(expireOrphanedCalendarTestSession(
+      checkout.id, reservation.id, { secretKey: config.secretKey, request },
+    )).rejects.toThrow(/orphan expiry failed \(HTTP 409\)/);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("does not accept a completed, paid, LIVE, or mismatched Stripe expiry", async () => {
