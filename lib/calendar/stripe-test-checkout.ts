@@ -110,8 +110,7 @@ export async function createStripeTestCalendarCheckout(
       payload.client_reference_id !== reservation.id ||
       typeof payload.expires_at !== "number" ||
       !Number.isSafeInteger(payload.expires_at) ||
-      payload.expires_at < now + 30 * 60 ||
-      payload.expires_at > now + 24 * 60 * 60) {
+      payload.expires_at !== expiration) {
     throw new Error("Stripe TEST session amount, reference or expiry did not reconcile.");
   }
   const checkoutUrl = new URL(payload.url);
