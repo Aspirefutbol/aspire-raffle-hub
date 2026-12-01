@@ -25,6 +25,9 @@ type StripeCheckoutResponse = {
   currency?: unknown;
   client_reference_id?: unknown;
   expires_at?: unknown;
+  status?: unknown;
+  payment_status?: unknown;
+  metadata?: unknown;
 };
 
 export type StripeTestCheckoutConfig = {
@@ -112,6 +115,14 @@ export async function createStripeTestCalendarCheckout(
       !Number.isSafeInteger(payload.expires_at) ||
       payload.expires_at !== expiration) {
     throw new Error("Stripe TEST session amount, reference or expiry did not reconcile.");
+  }
+  // A creation response must describe an open, unpaid session scoped to
+  // this reservation. An idempotent replay may return a cached response;
+  // authoritative recovery still needs a fresh Stripe/DB reconciliation.
+  if (payload.status !== "open" || payload.payment_status !== "unpaid" ||
+      !payload.metadata || typeof payload.metadata !== "object" ||
+      (payload.metadata as Record<string, unknown>).reservation_id !== reservation.id) {
+    throw new Error("Stripe TEST session is not a matching open/unpaid checkout.");
   }
   const checkoutUrl = new URL(payload.url);
   if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "checkout.stripe.com") {

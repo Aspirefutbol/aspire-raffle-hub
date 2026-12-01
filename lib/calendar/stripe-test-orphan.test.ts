@@ -24,6 +24,9 @@ const checkout = {
   currency: "usd",
   client_reference_id: reservation.id,
   expires_at: NOW + 45 * 60,
+  status: "open",
+  payment_status: "unpaid",
+  metadata: { reservation_id: reservation.id },
 };
 const expired = {
   id: checkout.id,
@@ -65,6 +68,26 @@ describe("Stripe TEST calendar attachment and orphan recovery", () => {
       reservation.id, checkout.id, new Date(checkout.expires_at * 1000).toISOString(),
     );
     expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("never attaches or returns a URL from a terminal or mismatched creation response", async () => {
+    for (const change of [
+      { status: "expired" },
+      { status: "complete", payment_status: "paid" },
+      { metadata: { reservation_id: "different-reservation" } },
+    ]) {
+      const request = vi.fn<typeof fetch>(async () => response({ ...checkout, ...change }));
+      const attach = vi.fn(async () => ({
+        id: reservation.id,
+        status: "CHECKOUT_PENDING" as const,
+        checkout_session_id: checkout.id,
+      }));
+      await expect(startAttachedStripeTestCalendarCheckout(
+        reservation, { ...config, request }, attach,
+      )).rejects.toThrow(/matching open\/unpaid checkout/);
+      expect(attach).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("never expires a possibly committed session after a lost database response", async () => {

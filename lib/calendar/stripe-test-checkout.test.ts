@@ -25,6 +25,9 @@ const stripeResult = {
   currency: "usd",
   client_reference_id: reservation.id,
   expires_at: TEST_NOW + 45 * 60,
+  status: "open",
+  payment_status: "unpaid",
+  metadata: { reservation_id: reservation.id },
 };
 
 function transport(payload: unknown = stripeResult, status = 200) {
@@ -115,6 +118,24 @@ describe("calendar Stripe TEST checkout handoff", () => {
       await expect(createStripeTestCalendarCheckout(reservation, {
         ...config, request: transport({ ...stripeResult, ...corrupt }),
       })).rejects.toThrow(/did not reconcile/);
+    }
+  });
+
+  it("rejects terminal, paid, unknown or wrongly scoped checkout creation responses", async () => {
+    const config = { secretKey: "sk_test_fake", siteOrigin: "https://example.test", nowEpochSeconds: TEST_NOW };
+    for (const corrupt of [
+      { status: "expired" },
+      { status: "complete" },
+      { status: undefined },
+      { payment_status: "paid" },
+      { payment_status: "no_payment_required" },
+      { payment_status: undefined },
+      { metadata: undefined },
+      { metadata: { reservation_id: "different-reservation" } },
+    ]) {
+      await expect(createStripeTestCalendarCheckout(reservation, {
+        ...config, request: transport({ ...stripeResult, ...corrupt }),
+      })).rejects.toThrow(/matching open\/unpaid checkout/);
     }
   });
 
