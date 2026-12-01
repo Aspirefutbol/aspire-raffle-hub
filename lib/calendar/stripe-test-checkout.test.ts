@@ -106,6 +106,10 @@ describe("calendar Stripe TEST checkout handoff", () => {
       { currency: "eur" },
       { client_reference_id: "a-different-reservation" },
       { expires_at: TEST_NOW + 60 },
+      // A plausible Stripe lifetime still must match this exact request.
+      { expires_at: TEST_NOW + 30 * 60 },
+      { expires_at: TEST_NOW + 60 * 60 },
+      { expires_at: TEST_NOW + 45 * 60 + 1 },
       { expires_at: TEST_NOW + 25 * 60 * 60 },
     ]) {
       await expect(createStripeTestCalendarCheckout(reservation, {
