@@ -1,0 +1,47 @@
+import {calendarCapabilityDigest, type createReviewDonorBoundary} from './stripe-test-donor-boundary';
+// Review-only Fetch HTTP boundary. No deployed route, grants or provider credentials.
+type Donor=ReturnType<typeof createReviewDonorBoundary>;
+export type RateCheck=Readonly<{key:string;limit:number;windowSeconds:number}>;
+export interface Ingress {
+  // Must come from authenticated platform ingress, never caller headers/body.
+  clientKey(request:Request):Promise<string>;
+  // Distributed, atomic all-or-none counter check; no local-memory fallback.
+  admit(checks:readonly RateCheck[]):Promise<boolean>;
+}
+const MAX=4096;
+const error=(status:number)=>response({error:'TEST calendar unavailable; retry or reconcile.'},status);
+function response(body:unknown,status=200){return new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});}
+const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype;
+async function boundedJson(request:Request):Promise<unknown>{
+ const length=request.headers.get('content-length');
+ if(length!==null&&(!/^[0-9]{1,10}$/.test(length)||Number(length)>MAX))throw Error('body');
+ if(!request.body)throw Error('body');
+ const reader=request.body.getReader();const chunks:Uint8Array[]=[];let size=0;
+ let timedOut=false;const timer=setTimeout(()=>{timedOut=true;void reader.cancel().catch(()=>{});},5000);
+ try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>MAX)throw Error('body');chunks.push(value);}
+ if(timedOut||request.signal.aborted||(length!==null&&size!==Number(length)))throw Error('body');
+ const bytes=new Uint8Array(size);let at=0;for(const c of chunks){bytes.set(c,at);at+=c.byteLength;}
+ return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+ }finally{clearTimeout(timer);void reader.cancel().catch(()=>{});}
+}
+export function createReviewDonorHttp(donor:Donor,ingress:Ingress,siteOrigin:string){
+ const origin=new URL(siteOrigin);if(origin.protocol!=='https:'||origin.origin!==siteOrigin)throw Error('invalid configured origin');
+ return async function handle(request:Request):Promise<Response>{
+  try{
+   const url=new URL(request.url);const action=url.pathname==='/api/calendar/test/reserve'?'reserve':url.pathname==='/api/calendar/test/checkout'?'checkout':null;
+   if(url.origin!==siteOrigin||!action||url.search||url.hash)return error(404);
+   if(request.method!=='POST')return error(405);
+   if(request.headers.get('origin')!==siteOrigin)return error(403);
+   const fetchSite=request.headers.get('sec-fetch-site');if(fetchSite!==null&&fetchSite!=='same-origin')return error(403);
+   if(!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get('content-type')??'')||request.headers.has('content-encoding'))return error(415);
+   const client=await ingress.clientKey(request);if(!/^[a-f0-9]{64}$/.test(client))return error(503);
+   if(await ingress.admit([{key:'calendar:test:global',limit:300,windowSeconds:60},{key:'calendar:test:client:'+client,limit:30,windowSeconds:60}])!==true)return error(429);
+   let body:unknown;try{body=await boundedJson(request);}catch{return error(400);}
+   if(!plain(body)||Object.keys(body).length!==(action==='reserve'?3:2)||!Object.hasOwn(body,'link')||!Object.hasOwn(body,'attempt')||(action==='reserve'&&!Object.hasOwn(body,'selection')))return error(400);
+   let link:string,attempt:string;try{link=calendarCapabilityDigest('link',body.link);attempt=calendarCapabilityDigest('attempt',body.attempt);}catch{return error(400);}
+   if(await ingress.admit([{key:'calendar:test:link:'+link,limit:60,windowSeconds:60},{key:'calendar:test:attempt:'+attempt,limit:10,windowSeconds:60}])!==true)return error(429);
+   if(action==='reserve'){const r=await donor.reserve(body.link,body.attempt,body.selection);return response({status:r.status,days:r.days,multiplier:r.multiplier,totalCents:r.totalCents,expiresAt:r.expiresAt,replayed:r.replayed});}
+   const r=await donor.checkout(body.link,body.attempt);return response({url:r.url,expiresAtEpochSeconds:r.expiresAtEpochSeconds});
+  }catch{return error(503);}
+ };
+}
