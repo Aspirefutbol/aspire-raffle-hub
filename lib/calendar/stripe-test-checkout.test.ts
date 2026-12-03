@@ -48,6 +48,7 @@ describe("calendar Stripe TEST checkout handoff", () => {
     const [requestUrl, options] = request.mock.calls[0]!;
     expect(requestUrl).toBe("https://api.stripe.com/v1/checkout/sessions");
     expect(options?.method).toBe("POST");
+    expect(options?.redirect).toBe("error");
     expect(new Headers(options?.headers).get("Idempotency-Key")).toBe(
       `calendar-test-${reservation.id}`);
     const body = new URLSearchParams(options?.body as string);
@@ -100,6 +101,32 @@ describe("calendar Stripe TEST checkout handoff", () => {
     await expect(createStripeTestCalendarCheckout(reservation, {
       ...config, request: transport({ ...stripeResult, url: "https://evil.example.test/phish" }),
     })).rejects.toThrow(/untrusted Checkout URL/);
+  });
+
+  it("rejects Checkout URLs for a different session, credentials, or port", async () => {
+    const config = { secretKey: "sk_test_fake", siteOrigin: "https://example.test", nowEpochSeconds: TEST_NOW };
+    for (const url of [
+      "https://checkout.stripe.com/c/pay/cs_test_other",
+      "https://checkout.stripe.com/c/pay/cs_live_synthetic",
+      "https://checkout.stripe.com/elsewhere",
+      "https://user:pass@checkout.stripe.com/c/pay/cs_test_synthetic_only",
+      "https://checkout.stripe.com:444/c/pay/cs_test_synthetic_only",
+    ]) {
+      await expect(createStripeTestCalendarCheckout(reservation, {
+        ...config, request: transport({ ...stripeResult, url }),
+      })).rejects.toThrow(/untrusted Checkout URL/);
+    }
+  });
+
+  it("preserves the opaque fragment of the exact matching TEST URL", async () => {
+    const url = stripeResult.url + "#synthetic-fragment";
+    const result = await createStripeTestCalendarCheckout(reservation, {
+      secretKey: "sk_test_fake",
+      siteOrigin: "https://example.test",
+      nowEpochSeconds: TEST_NOW,
+      request: transport({ ...stripeResult, url }),
+    });
+    expect(result.url).toBe(url);
   });
 
   it("rejects mismatched amounts, missing Stripe reference, or implausible expiry", async () => {
