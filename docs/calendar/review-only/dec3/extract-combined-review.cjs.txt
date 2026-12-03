@@ -1,0 +1,44 @@
+'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const EXPECTED = 'a8f372a37262825513f990cf9f5ac53c5b88ed8118723d1981640030d37c2b65';
+const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+function extract(raw, expected) {
+  if (sha(raw) !== expected) throw Error('Combined manifest checksum mismatch');
+  const manifest = JSON.parse(raw.toString('utf8'));
+  if (manifest.version !== 1 || !manifest.files || Array.isArray(manifest.files)) throw Error('Manifest format');
+  const verified = [];
+  for (const [name, entry] of Object.entries(manifest.files)) {
+    const allowed = /^(?:candidate\/lib\/calendar\/[a-z0-9-]+\.ts|sql-review\/[a-zA-Z0-9_.-]+|[a-z0-9-]+\.test\.cjs)$/.test(name);
+    if (!allowed || name.includes('..')) throw Error('Unsafe source path');
+    if (typeof entry.base64 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw Error('Invalid entry');
+    const data = Buffer.from(entry.base64, 'base64');
+    if (data.toString('base64') !== entry.base64 || sha(data) !== entry.sha256) throw Error('Source checksum mismatch: ' + name);
+    verified.push([name, data]);
+  }
+  if (!verified.length) throw Error('Empty candidate');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aspire-south-review-'));
+  try {
+    for (const [name, data] of verified) {
+      const dest = path.join(dir, name);
+      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(dest, data, { flag: 'wx', mode: 0o600 });
+    }
+    return dir;
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+}
+module.exports = { extract };
+if (require.main === module) {
+  if (process.argv.length !== 3) throw Error('Pass only the exact combined-source-candidate.json file');
+  const raw = fs.readFileSync(process.argv[2]);
+  const manifest = JSON.parse(raw.toString('utf8'));
+  if (Object.keys(manifest.files || {}).length !== 28) throw Error('Unexpected candidate file count');
+  const dir = extract(raw, EXPECTED);
+  console.error('Review-only sources verified and extracted. No SQL applied; no provider call.');
+  process.stdout.write(dir + '\n');
+}
