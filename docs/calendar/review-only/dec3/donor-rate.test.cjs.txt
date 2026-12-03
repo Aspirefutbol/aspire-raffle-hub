@@ -1,0 +1,12 @@
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {createReviewDonorRateIngress:create}=require('./compiled/stripe-test-donor-rate.js');
+const id='a'.repeat(64), other='b'.repeat(64);
+const c=(key,limit,windowSeconds=60)=>({key:'calendar:test:'+key,limit,windowSeconds});
+const pre=[c('global',300),c('client:'+id,30)], cap=[c('link:'+id,60),c('attempt:'+other,10)];
+const req=new Request('https://synthetic.example/',{headers:{'x-forwarded-for':'spoofed'}});
+const fixture=(admitted=true)=>{const calls=[];return {calls,ingress:create({query:async(...a)=>{calls.push(a);return{rows:[{admitted}]}}},async()=>id)}};
+test('existing HTTP admission stages map to one parameterized statement each',async()=>{const f=fixture();assert.equal(await f.ingress.clientKey(req),id);assert.equal(await f.ingress.admit(pre),true);assert.equal(await f.ingress.admit(cap),true);assert.equal(f.calls.length,2);for(const [i,stage] of ['pre','cap'].entries()){assert.equal(f.calls[i][0],'select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted');assert.deepEqual(f.calls[i][1],[stage,...[pre,cap][i].map(x=>x.key)]);}});
+test('rejects caller-tuned limits, malformed digest, mixed/reversed stages, extra keys and windows before database access',async()=>{const f=fixture();for(const checks of [[],[...pre,...cap],pre.slice().reverse(),[pre[0],cap[1]],[c('global',301),pre[1]],[pre[0],c('client:'+id,30,120)],[cap[0],c('attempt:raw-capability',10)]])await assert.rejects(f.ingress.admit(checks));assert.equal(f.calls.length,0);});
+test('database false is an explicit denial, not a fallback',async()=>{const f=fixture(false);assert.equal(await f.ingress.admit(pre),false);assert.equal(f.calls.length,1);});
+test('missing/ambiguous/malformed database responses fail closed',async()=>{for(const rows of [[],[{admitted:'true'}],[{admitted:null}],[{admitted:true},{admitted:true}]])await assert.rejects(create({query:async()=>({rows})},async()=>id).admit(cap));await assert.rejects(create({query:async()=>{throw Error('outage')}},async()=>id).admit(pre));});
+test('identity is injected from trusted ingress, not extracted from spoofable header',async()=>{assert.equal(await fixture().ingress.clientKey(req),id);for(const bad of ['spoofed','A'.repeat(64),'',null])await assert.rejects(create({query:async()=>{throw Error('unexpected')}},async()=>bad).clientKey(req));});
