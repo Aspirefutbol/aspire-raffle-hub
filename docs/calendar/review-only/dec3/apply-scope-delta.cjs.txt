@@ -1,0 +1,24 @@
+// Read-only source archive -> new local scratch directory. Never run on a live checkout.
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),zlib=require('node:zlib');
+const [archive,delta,out]=process.argv.slice(2);
+if(!archive||!delta||!out||fs.existsSync(out))throw Error('Supply extracted verified ZIP, delta file, and a nonexistent scratch output directory');
+const hash=x=>crypto.createHash('sha256').update(x).digest('hex');
+const packed=fs.readFileSync(delta);
+if(hash(packed)!=='58e4993204df48b0c0f13323f29274edca52a6935187b844b72af4fc12e6e5cb')throw Error('Delta checksum mismatch');
+const patches=JSON.parse(zlib.gunzipSync(packed));
+const results=[];
+for(const [file,p] of Object.entries(patches)){
+ if(path.isAbsolute(file)||file.split('/').includes('..'))throw Error('Invalid path');
+ const oldPath=path.join(archive,file);const original=p.new?Buffer.alloc(0):fs.readFileSync(oldPath);
+ if(p.new&&fs.existsSync(oldPath))throw Error('Unexpected existing file: '+file);
+ if(hash(original)!==p.before)throw Error('Input checksum mismatch: '+file);
+ let bytes=original,previous=original.length;
+ for(const [start,end,insert] of [...p.edits].reverse()){
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>previous)throw Error('Invalid edit: '+file);
+  bytes=Buffer.concat([bytes.subarray(0,start),Buffer.from(insert,'base64'),bytes.subarray(end)]);previous=start;
+ }
+ if(hash(bytes)!==p.after)throw Error('Output checksum mismatch: '+file);
+ results.push([file,bytes]);
+}
+fs.cpSync(archive,out,{recursive:true,errorOnExist:true,force:false});
+for(const [file,bytes] of results){fs.writeFileSync(path.join(out,file),bytes);console.log(file,hash(bytes));}
