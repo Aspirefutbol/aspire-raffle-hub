@@ -1,0 +1,49 @@
+-- REVIEW ONLY. Proposed after calendar_private exists. Do not apply before independent approval.
+-- Separate restricted limiter identity / policy design and actual concurrency tests are gates.
+create table calendar_private.donor_rate_review (
+  rate_key text not null check (rate_key = 'calendar:test:global' or rate_key ~ '^calendar:test:(client|link|attempt):[0-9a-f]{64}$'),
+  bucket bigint not null,
+  hits integer not null default 0 check (hits between 0 and 300),
+  primary key (rate_key,bucket)
+);
+create index donor_rate_review_bucket_idx on calendar_private.donor_rate_review(bucket);
+alter table calendar_private.donor_rate_review enable row level security;
+revoke all on table calendar_private.donor_rate_review from public, anon, authenticated;
+
+create function calendar_private.admit_donor_rate_review(p_stage text,p_first text,p_second text)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+declare
+  first_limit integer;
+  second_limit integer;
+  first_hits integer;
+  second_hits integer;
+  current_bucket bigint;
+begin
+  if p_stage is null or p_first is null or p_second is null then
+    raise exception 'Rate admission unavailable' using errcode='22023';
+  end if;
+  -- Every caller uses the same order within its disjoint key family.
+  if p_stage='pre' and p_first='calendar:test:global' and p_second ~ '^calendar:test:client:[0-9a-f]{64}$' then
+    first_limit:=300; second_limit:=30;
+  elsif p_stage='cap' and p_first ~ '^calendar:test:link:[0-9a-f]{64}$' and p_second ~ '^calendar:test:attempt:[0-9a-f]{64}$' then
+    first_limit:=60; second_limit:=10;
+  else
+    raise exception 'Rate admission unavailable' using errcode='22023';
+  end if;
+  current_bucket:=floor(extract(epoch from clock_timestamp())/60)::bigint;
+  insert into calendar_private.donor_rate_review(rate_key,bucket) values(p_first,current_bucket) on conflict do nothing;
+  select hits into strict first_hits from calendar_private.donor_rate_review where rate_key=p_first and bucket=current_bucket for update;
+  if first_hits>=first_limit then return false; end if;
+  insert into calendar_private.donor_rate_review(rate_key,bucket) values(p_second,current_bucket) on conflict do nothing;
+  select hits into strict second_hits from calendar_private.donor_rate_review where rate_key=p_second and bucket=current_bucket for update;
+  if second_hits>=second_limit then return false; end if;
+  -- Both increments commit together. No hit increments on denial; an inserted zero row may remain.
+  update calendar_private.donor_rate_review set hits=hits+1 where rate_key=p_first and bucket=current_bucket;
+  update calendar_private.donor_rate_review set hits=hits+1 where rate_key=p_second and bucket=current_bucket;
+  return true;
+end; $$;
+revoke all on function calendar_private.admit_donor_rate_review(text,text,text) from public, anon, authenticated;
+-- No grants or RLS policies are supplied: fail closed pending review of actual runtime identity.
+-- Fixed-window limits allow a boundary burst. Dedicated bounded connection/statement timeouts,
+-- authenticated ingress identity, stale-bucket cleanup with a separate restricted maintenance role,
+-- and platform-level abuse limits remain required. Do not use this as a production migration.
