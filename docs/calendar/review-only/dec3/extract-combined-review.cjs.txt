@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const EXPECTED = 'a8f372a37262825513f990cf9f5ac53c5b88ed8118723d1981640030d37c2b65';
+const EXPECTED = '642d0cb8a25e1f4037ee0db1d5b3efc5b054d1be1897895e57af6a4a24fa0283';
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function extract(raw, expected) {
   if (sha(raw) !== expected) throw Error('Combined manifest checksum mismatch');
@@ -37,7 +37,7 @@ if (require.main === module) {
   if (process.argv.length !== 3) throw Error('Pass only the exact combined-source-candidate.json file');
   const raw = fs.readFileSync(process.argv[2]);
   const manifest = JSON.parse(raw.toString('utf8'));
-  if (Object.keys(manifest.files || {}).length !== 28) throw Error('Unexpected candidate file count');
+  if (Object.keys(manifest.files || {}).length !== 31) throw Error('Unexpected candidate file count');
   const dir = extract(raw, EXPECTED);
   console.error('Review-only sources verified and extracted. No SQL applied; no provider call.');
   process.stdout.write(dir + '\n');
