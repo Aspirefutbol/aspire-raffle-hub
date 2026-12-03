@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createStripeTestCalendarCheckout,
+  prepareStripeTestCalendarIntent,
+  createStripeTestCalendarSessionFromIntent,
+  retrieveAttachedStripeTestCalendarSession,
   type CalendarReservationSnapshot,
 } from "./stripe-test-checkout";
 
@@ -172,5 +175,60 @@ describe("calendar Stripe TEST checkout handoff", () => {
       siteOrigin: "https://example.test",
       request: transport({ error: { message: "INTERNAL_SECRET" } }, 400),
     })).rejects.toThrow("Stripe TEST checkout could not start (HTTP 400).");
+  });
+});
+
+describe("calendar TEST immutable checkout transport", () => {
+  const siteOrigin = "https://aspire-south-staging.example.test";
+  const config = { secretKey: "sk_test_fake", siteOrigin, nowEpochSeconds: TEST_NOW };
+  const intent = prepareStripeTestCalendarIntent(reservation, siteOrigin, TEST_NOW);
+  const attached: CalendarReservationSnapshot = { ...reservation, status: "CHECKOUT_PENDING" };
+
+  it("retries with identical committed bytes and does not expose URL during create", async () => {
+    const request = transport();
+    const expected = { id: stripeResult.id, expiresAtEpochSeconds: stripeResult.expires_at };
+    expect(await createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request })).toEqual(expected);
+    expect(await createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW + 120 })).toEqual(expected);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]![1]?.body).toBe(intent.body);
+    expect(request.mock.calls[1]![1]?.body).toBe(intent.body);
+    for (const [, options] of request.mock.calls) {
+      expect(new Headers(options?.headers).get("Idempotency-Key")).toBe(intent.idempotencyKey);
+      expect(options?.redirect).toBe("error");
+    }
+  });
+
+  it("rejects duplicate days, altered intent, and elapsed creation window before any request", async () => {
+    const request = transport();
+    expect(() => prepareStripeTestCalendarIntent({ ...reservation, days: [10, 10] }, siteOrigin, TEST_NOW)).toThrow(/Duplicate/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, { ...intent, body: intent.body + "&extra=1" }, { ...config, request })).rejects.toThrow(/intent does not reconcile/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW + 900 })).rejects.toThrow(/window closed/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW - 1 })).rejects.toThrow(/window closed/);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("retrieves only the exact attached TEST session with a fresh GET", async () => {
+    const request = transport();
+    const result = await retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, { ...config, request });
+    expect(result).toEqual({ id: stripeResult.id, url: stripeResult.url, expiresAtEpochSeconds: stripeResult.expires_at });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0]).toBe("https://api.stripe.com/v1/checkout/sessions/" + stripeResult.id);
+    expect(request.mock.calls[0]![1]?.method).toBe("GET");
+    expect(request.mock.calls[0]![1]?.redirect).toBe("error");
+    expect(request.mock.calls[0]![1]?.cache).toBe("no-store");
+  });
+
+  it("rejects uncommitted, expired, non-TEST or mismatched attachments", async () => {
+    const request = transport();
+    await expect(retrieveAttachedStripeTestCalendarSession(reservation, intent, stripeResult.id, { ...config, request })).rejects.toThrow(/unavailable/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, { ...config, request, nowEpochSeconds: intent.expiresAtEpochSeconds })).rejects.toThrow(/unavailable/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, "cs_live_invalid", { ...config, request })).rejects.toThrow(/unavailable/);
+    expect(request).not.toHaveBeenCalled();
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, {
+      ...config, request: transport({ ...stripeResult, id: "cs_test_other", url: "https://checkout.stripe.com/c/pay/cs_test_other" }),
+    })).rejects.toThrow(/invalid Checkout session/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, {
+      ...config, request: transport({ ...stripeResult, payment_status: "paid" }),
+    })).rejects.toThrow(/matching open\/unpaid checkout/);
   });
 });
