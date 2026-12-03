@@ -25,6 +25,22 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      # Draft #48 only: exercise the inert, exact-blob account-binding candidate
+      # in scratch space. No schema application, secrets, provider calls, or deploy.
+      - name: Review-only Stripe TEST account-binding candidate (mock)
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 48
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          cp docs/calendar/review-only/dec2/account-binding-correction.cjs.txt "$scratch/generate.cjs"
+          env -i PATH="$PATH" node "$scratch/generate.cjs" "$GITHUB_WORKSPACE" "$scratch/candidate"
+          cd "$scratch/candidate"
+          env -i PATH="$PATH" "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --strict --target ES2022 --module commonjs --lib ES2022,DOM --outDir compiled *.ts
+          # Fixtures inject fake provider requests. Fail closed on accidental global fetch.
+          printf '%s\n' "globalThis.fetch = async () => { throw new Error('Unexpected real fetch in synthetic review'); };" > no-real-fetch.cjs
+          env -i PATH="$PATH" node --require ./no-real-fetch.cjs --test provider-scope.test.cjs account-binding.test.cjs
       - run: npm run build
         env:
           NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:54321
