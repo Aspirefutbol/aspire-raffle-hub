@@ -1,0 +1,28 @@
+-- Append after exact original fixture prefix, before first reservation test.
+select ok(not has_function_privilege('anon','calendar_private.reserve_donor_review(text,text,integer[],integer,text,text)','EXECUTE'),'anon denied direct reserve');
+select ok(not has_function_privilege('authenticated','calendar_private.reserve_donor_review(text,text,integer[],integer,text,text)','EXECUTE'),'authenticated denied direct donor reserve');
+select ok(not has_function_privilege('service_role','calendar_private.reserve_donor_review(text,text,integer[],integer,text,text)','EXECUTE'),'Data API service role denied direct reserve');
+insert into calendar_private.checkout_links(link_digest,organization_id,campaign_id,participant_id,expires_at)
+values
+ (repeat('a',64),pg_temp.cid('org-a'),pg_temp.cid('campaign-a'),pg_temp.participant('player-a'),clock_timestamp()+interval '2 hours'),
+ (repeat('b',64),pg_temp.cid('org-a'),pg_temp.cid('campaign-a'),pg_temp.participant('player-a2'),clock_timestamp()+interval '2 hours'),
+ (repeat('c',64),pg_temp.cid('org-a'),pg_temp.cid('campaign-a'),pg_temp.participant('player-a'),clock_timestamp()-interval '1 hour');
+insert into pg_temp.calendar_test_results
+select 'donor',calendar_private.reserve_donor_review(repeat('a',64),repeat('d',64),array[10,11],5,'Synthetic Donor','Donor@Example.Test');
+select is((select result->>'status' from pg_temp.calendar_test_results where label='donor'),'HELD','donor reserve is held only');
+select is((select (result->>'total_cents')::bigint from pg_temp.calendar_test_results where label='donor'),10500::bigint,'5x authoritative price');
+select is((calendar_private.reserve_donor_review(repeat('a',64),repeat('d',64),array[11,10],5,'Synthetic Donor','donor@example.test')->>'replayed')::boolean,true,'exact normalized retry replays');
+select is((select count(*) from calendar_private.checkout_attempts where attempt_digest=repeat('d',64)),1::bigint,'one attempt committed');
+select is((select count(*) from calendar_private.reservations where id=(select reservation_id from calendar_private.checkout_attempts where attempt_digest=repeat('d',64)) and request_key=(select id from calendar_private.checkout_attempts where attempt_digest=repeat('d',64))),1::bigint,'exact reservation/attempt binding');
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('a',64),repeat('d',64),array[10,12],5,'Synthetic Donor','donor@example.test')$$,'23505',null,'changed payload denied');
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('b',64),repeat('d',64),array[10,11],5,'Synthetic Donor','donor@example.test')$$,'42501',null,'cross-player attempt denied');
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('a',64),repeat('e',64),array[11],1,'Synthetic Donor','donor@example.test')$$,'23505',null,'exclusive day blocks another donor');
+select is((select count(*) from calendar_private.checkout_attempts where attempt_digest=repeat('e',64)),0::bigint,'failed reservation creates no attempt');
+select is(calendar_private.reserve_donor_review(repeat('b',64),repeat('e',64),array[11],1,'Synthetic Donor','donor@example.test')->>'status','HELD','same day available for other player');
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('c',64),repeat('f',64),array[12],1,'Synthetic Donor','donor@example.test')$$,'42501',null,'expired link denied');
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('a',64),repeat('a',64),array[12],1,'Synthetic Donor','donor@example.test')$$,'42501',null,'link cannot equal attempt');
+select ok(not (select result ?| array['supporter_name','supporter_email','organization_id','campaign_id','participant_id','checkout_session_id','link_digest','attempt_digest'] from pg_temp.calendar_test_results where label='donor'),'response excludes private fields');
+update calendar_private.checkout_links set revoked_at=clock_timestamp() where link_digest=repeat('a',64);
+select throws_ok($$select calendar_private.reserve_donor_review(repeat('a',64),repeat('d',64),array[10,11],5,'Synthetic Donor','donor@example.test')$$,'42501',null,'revoked link denies replay');
+select * from finish();
+rollback;
