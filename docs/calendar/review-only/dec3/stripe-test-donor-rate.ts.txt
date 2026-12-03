@@ -1,0 +1,29 @@
+// Review-only: implements the existing donor HTTP Ingress contract. No role or route is mounted.
+export type RateCheck=Readonly<{key:string;limit:number;windowSeconds:number}>;
+type RateRow={admitted:unknown};
+export interface RatePort { query(sql:string, args:readonly unknown[]):Promise<{rows:readonly RateRow[]}> }
+const global='calendar:test:global';
+const client=/^calendar:test:client:[a-f0-9]{64}$/;
+const link=/^calendar:test:link:[a-f0-9]{64}$/;
+const attempt=/^calendar:test:attempt:[a-f0-9]{64}$/;
+const match=(c:RateCheck,key:string|RegExp,limit:number)=>c.windowSeconds===60&&c.limit===limit&&(typeof key==='string'?c.key===key:key.test(c.key));
+export function createReviewDonorRateIngress(port:RatePort, trustedClientKey:(request:Request)=>Promise<string>){
+ return {
+  async clientKey(request:Request):Promise<string>{
+   const key=await trustedClientKey(request);
+   if(typeof key!=='string'||!/^[a-f0-9]{64}$/.test(key))throw Error('Rate identity unavailable');
+   return key;
+  },
+  async admit(checks:readonly RateCheck[]):Promise<boolean>{
+   if(checks.length!==2)throw Error('Invalid rate admission');
+   const [a,b]=checks;
+   const stage=match(a,global,300)&&match(b,client,30)?'pre':match(a,link,60)&&match(b,attempt,10)?'cap':null;
+   if(!stage)throw Error('Invalid rate admission');
+   // A single autocommitted statement on the dedicated restricted runtime connection.
+   // The DB enforces stage, limits and ordering again; no caller-controlled limits or clock.
+   const result=await port.query('select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted',[stage,a.key,b.key]);
+   if(result.rows.length!==1||typeof result.rows[0].admitted!=='boolean')throw Error('Rate result unavailable');
+   return result.rows[0].admitted;
+  }
+ };
+}
