@@ -100,6 +100,7 @@ export async function createStripeTestCalendarCheckout(
     },
     body: body.toString(),
     cache: "no-store",
+    redirect: "error",
   });
   if (!response.ok) throw new Error(`Stripe TEST checkout could not start (HTTP ${response.status}).`);
 
@@ -125,7 +126,9 @@ export async function createStripeTestCalendarCheckout(
     throw new Error("Stripe TEST session is not a matching open/unpaid checkout.");
   }
   const checkoutUrl = new URL(payload.url);
-  if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "checkout.stripe.com") {
+  if (checkoutUrl.protocol !== "https:" || checkoutUrl.hostname !== "checkout.stripe.com" ||
+      checkoutUrl.username || checkoutUrl.password || checkoutUrl.port ||
+      checkoutUrl.pathname !== `/c/pay/${payload.id}`) {
     throw new Error("Stripe returned an untrusted Checkout URL.");
   }
   return { id: payload.id, url: checkoutUrl.toString(), expiresAtEpochSeconds: payload.expires_at };
