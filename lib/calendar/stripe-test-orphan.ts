@@ -10,8 +10,10 @@ import {
  * The returned Stripe URL MUST NOT reach a browser until an authorized
  * trusted database transaction has attached the exact session to the held
  * reservation. The attachment callback is not an exposed RPC or public API.
- * A failed attachment immediately attempts to expire the orphan at Stripe
- * instead of leaving an untracked payment URL in circulation.
+ * An ambiguous attachment result must NOT expire Stripe's session: the
+ * database may have committed before a response was lost. The caller must
+ * reconcile authoritative database state before performing separate cleanup.
+ * No checkout URL is returned on uncertainty.
  */
 export type AttachedCalendarTestCheckout = {
   id: string;
@@ -49,27 +51,39 @@ export async function expireOrphanedCalendarTestSession(
     throw new Error("Invalid Stripe TEST orphan identifiers.");
   }
 
-  const response = await (config.request ?? fetch)(
-    "https://api.stripe.com/v1/checkout/sessions/" +
-      encodeURIComponent(sessionId) + "/expire",
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${config.secretKey}` },
-      cache: "no-store",
-    },
-  );
+  const request = config.request ?? fetch;
+  const url = "https://api.stripe.com/v1/checkout/sessions/" + encodeURIComponent(sessionId);
+  const headers = { Authorization: `Bearer ${config.secretKey}` };
+  const matchesUnpaidTestSession = (session: StripeExpiredSession | null): boolean =>
+    !!session && session.id === sessionId && session.livemode === false &&
+    session.mode === "payment" && session.payment_status === "unpaid" &&
+    session.client_reference_id === reservationId &&
+    !!session.metadata && typeof session.metadata === "object" &&
+    (session.metadata as Record<string, unknown>).reservation_id === reservationId;
+
+  // This Stripe preflight is not proof of database orphanhood. The trusted
+  // caller must separately serialize cleanup against attachment; no inventory
+  // can be released on the basis of this transport helper alone.
+  const preflight = await request(url, { method: "GET", headers, cache: "no-store" });
+  if (!preflight.ok) {
+    throw new Error(`Stripe TEST orphan retrieval failed (HTTP ${preflight.status}).`);
+  }
+  const current = await preflight.json() as StripeExpiredSession | null;
+  if (!matchesUnpaidTestSession(current)) {
+    throw new Error("Stripe did not confirm a matching unpaid TEST orphan before expiry.");
+  }
+  if (current?.status === "expired") return;
+  if (current?.status !== "open") {
+    throw new Error("Stripe TEST orphan is not open or terminally expired.");
+  }
+
+  const response = await request(url + "/expire", { method: "POST", headers, cache: "no-store" });
   if (!response.ok) {
     // Never include the Stripe error body or a secret in an error message.
     throw new Error(`Stripe TEST orphan expiry failed (HTTP ${response.status}).`);
   }
-
-  const expired = await response.json() as StripeExpiredSession;
-  if (!expired || expired.id !== sessionId || expired.livemode !== false ||
-      expired.mode !== "payment" || expired.status !== "expired" ||
-      expired.payment_status !== "unpaid" ||
-      expired.client_reference_id !== reservationId ||
-      !expired.metadata || typeof expired.metadata !== "object" ||
-      (expired.metadata as Record<string, unknown>).reservation_id !== reservationId) {
+  const expired = await response.json() as StripeExpiredSession | null;
+  if (!matchesUnpaidTestSession(expired) || expired?.status !== "expired") {
     throw new Error("Stripe did not confirm a matching expired/unpaid TEST orphan.");
   }
 }
@@ -98,17 +112,17 @@ export async function startAttachedStripeTestCalendarCheckout(
       throw new Error("Calendar checkout attachment did not reconcile.");
     }
   } catch {
-    // Do not leak a usable, unattached checkout URL. A Stripe failure leaves
-    // the local HELD reservation to expire normally; never release on a timer
-    // or a browser redirect without independently verified Stripe state.
-    try {
-      await expireOrphanedCalendarTestSession(session.id, reservation.id, config);
-    } catch {
-      throw new Error(
-        "TEST checkout attachment failed and orphan cleanup is unverified; manual review required.",
-      );
-    }
-    throw new Error("TEST checkout attachment failed; Stripe session expired safely.");
+    // A rejected response is not proof that attachment did not commit.
+    // Expiring here could invalidate a session already associated with a
+    // CHECKOUT_PENDING reservation after a lost database response.
+    //
+    // Never expose the checkout URL on an ambiguous outcome. A trusted
+    // caller must re-read the authoritative reservation/session association
+    // before invoking expireOrphanedCalendarTestSession, and must not release
+    // inventory on this catch path.
+    throw new Error(
+      "TEST checkout attachment outcome is uncertain; reconcile authoritative reservation state before orphan cleanup.",
+    );
   }
 
   return session;

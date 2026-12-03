@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createStripeTestCalendarCheckout,
+  prepareStripeTestCalendarIntent,
+  createStripeTestCalendarSessionFromIntent,
+  retrieveAttachedStripeTestCalendarSession,
   type CalendarReservationSnapshot,
 } from "./stripe-test-checkout";
 
@@ -25,6 +28,9 @@ const stripeResult = {
   currency: "usd",
   client_reference_id: reservation.id,
   expires_at: TEST_NOW + 45 * 60,
+  status: "open",
+  payment_status: "unpaid",
+  metadata: { reservation_id: reservation.id },
 };
 
 function transport(payload: unknown = stripeResult, status = 200) {
@@ -45,6 +51,7 @@ describe("calendar Stripe TEST checkout handoff", () => {
     const [requestUrl, options] = request.mock.calls[0]!;
     expect(requestUrl).toBe("https://api.stripe.com/v1/checkout/sessions");
     expect(options?.method).toBe("POST");
+    expect(options?.redirect).toBe("error");
     expect(new Headers(options?.headers).get("Idempotency-Key")).toBe(
       `calendar-test-${reservation.id}`);
     const body = new URLSearchParams(options?.body as string);
@@ -99,6 +106,32 @@ describe("calendar Stripe TEST checkout handoff", () => {
     })).rejects.toThrow(/untrusted Checkout URL/);
   });
 
+  it("rejects Checkout URLs for a different session, credentials, or port", async () => {
+    const config = { secretKey: "sk_test_fake", siteOrigin: "https://example.test", nowEpochSeconds: TEST_NOW };
+    for (const url of [
+      "https://checkout.stripe.com/c/pay/cs_test_other",
+      "https://checkout.stripe.com/c/pay/cs_live_synthetic",
+      "https://checkout.stripe.com/elsewhere",
+      "https://user:pass@checkout.stripe.com/c/pay/cs_test_synthetic_only",
+      "https://checkout.stripe.com:444/c/pay/cs_test_synthetic_only",
+    ]) {
+      await expect(createStripeTestCalendarCheckout(reservation, {
+        ...config, request: transport({ ...stripeResult, url }),
+      })).rejects.toThrow(/untrusted Checkout URL/);
+    }
+  });
+
+  it("preserves the opaque fragment of the exact matching TEST URL", async () => {
+    const url = stripeResult.url + "#synthetic-fragment";
+    const result = await createStripeTestCalendarCheckout(reservation, {
+      secretKey: "sk_test_fake",
+      siteOrigin: "https://example.test",
+      nowEpochSeconds: TEST_NOW,
+      request: transport({ ...stripeResult, url }),
+    });
+    expect(result.url).toBe(url);
+  });
+
   it("rejects mismatched amounts, missing Stripe reference, or implausible expiry", async () => {
     const config = { secretKey: "sk_test_fake", siteOrigin: "https://example.test", nowEpochSeconds: TEST_NOW };
     for (const corrupt of [
@@ -106,11 +139,33 @@ describe("calendar Stripe TEST checkout handoff", () => {
       { currency: "eur" },
       { client_reference_id: "a-different-reservation" },
       { expires_at: TEST_NOW + 60 },
+      // A plausible Stripe lifetime still must match this exact request.
+      { expires_at: TEST_NOW + 30 * 60 },
+      { expires_at: TEST_NOW + 60 * 60 },
+      { expires_at: TEST_NOW + 45 * 60 + 1 },
       { expires_at: TEST_NOW + 25 * 60 * 60 },
     ]) {
       await expect(createStripeTestCalendarCheckout(reservation, {
         ...config, request: transport({ ...stripeResult, ...corrupt }),
       })).rejects.toThrow(/did not reconcile/);
+    }
+  });
+
+  it("rejects terminal, paid, unknown or wrongly scoped checkout creation responses", async () => {
+    const config = { secretKey: "sk_test_fake", siteOrigin: "https://example.test", nowEpochSeconds: TEST_NOW };
+    for (const corrupt of [
+      { status: "expired" },
+      { status: "complete" },
+      { status: undefined },
+      { payment_status: "paid" },
+      { payment_status: "no_payment_required" },
+      { payment_status: undefined },
+      { metadata: undefined },
+      { metadata: { reservation_id: "different-reservation" } },
+    ]) {
+      await expect(createStripeTestCalendarCheckout(reservation, {
+        ...config, request: transport({ ...stripeResult, ...corrupt }),
+      })).rejects.toThrow(/matching open\/unpaid checkout/);
     }
   });
 
@@ -120,5 +175,60 @@ describe("calendar Stripe TEST checkout handoff", () => {
       siteOrigin: "https://example.test",
       request: transport({ error: { message: "INTERNAL_SECRET" } }, 400),
     })).rejects.toThrow("Stripe TEST checkout could not start (HTTP 400).");
+  });
+});
+
+describe("calendar TEST immutable checkout transport", () => {
+  const siteOrigin = "https://aspire-south-staging.example.test";
+  const config = { secretKey: "sk_test_fake", siteOrigin, nowEpochSeconds: TEST_NOW };
+  const intent = prepareStripeTestCalendarIntent(reservation, siteOrigin, TEST_NOW);
+  const attached: CalendarReservationSnapshot = { ...reservation, status: "CHECKOUT_PENDING" };
+
+  it("retries with identical committed bytes and does not expose URL during create", async () => {
+    const request = transport();
+    const expected = { id: stripeResult.id, expiresAtEpochSeconds: stripeResult.expires_at };
+    expect(await createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request })).toEqual(expected);
+    expect(await createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW + 120 })).toEqual(expected);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]![1]?.body).toBe(intent.body);
+    expect(request.mock.calls[1]![1]?.body).toBe(intent.body);
+    for (const [, options] of request.mock.calls) {
+      expect(new Headers(options?.headers).get("Idempotency-Key")).toBe(intent.idempotencyKey);
+      expect(options?.redirect).toBe("error");
+    }
+  });
+
+  it("rejects duplicate days, altered intent, and elapsed creation window before any request", async () => {
+    const request = transport();
+    expect(() => prepareStripeTestCalendarIntent({ ...reservation, days: [10, 10] }, siteOrigin, TEST_NOW)).toThrow(/Duplicate/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, { ...intent, body: intent.body + "&extra=1" }, { ...config, request })).rejects.toThrow(/intent does not reconcile/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW + 900 })).rejects.toThrow(/window closed/);
+    await expect(createStripeTestCalendarSessionFromIntent(reservation, intent, { ...config, request, nowEpochSeconds: TEST_NOW - 1 })).rejects.toThrow(/window closed/);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("retrieves only the exact attached TEST session with a fresh GET", async () => {
+    const request = transport();
+    const result = await retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, { ...config, request });
+    expect(result).toEqual({ id: stripeResult.id, url: stripeResult.url, expiresAtEpochSeconds: stripeResult.expires_at });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0]).toBe("https://api.stripe.com/v1/checkout/sessions/" + stripeResult.id);
+    expect(request.mock.calls[0]![1]?.method).toBe("GET");
+    expect(request.mock.calls[0]![1]?.redirect).toBe("error");
+    expect(request.mock.calls[0]![1]?.cache).toBe("no-store");
+  });
+
+  it("rejects uncommitted, expired, non-TEST or mismatched attachments", async () => {
+    const request = transport();
+    await expect(retrieveAttachedStripeTestCalendarSession(reservation, intent, stripeResult.id, { ...config, request })).rejects.toThrow(/unavailable/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, { ...config, request, nowEpochSeconds: intent.expiresAtEpochSeconds })).rejects.toThrow(/unavailable/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, "cs_live_invalid", { ...config, request })).rejects.toThrow(/unavailable/);
+    expect(request).not.toHaveBeenCalled();
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, {
+      ...config, request: transport({ ...stripeResult, id: "cs_test_other", url: "https://checkout.stripe.com/c/pay/cs_test_other" }),
+    })).rejects.toThrow(/invalid Checkout session/);
+    await expect(retrieveAttachedStripeTestCalendarSession(attached, intent, stripeResult.id, {
+      ...config, request: transport({ ...stripeResult, payment_status: "paid" }),
+    })).rejects.toThrow(/matching open\/unpaid checkout/);
   });
 });

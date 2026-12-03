@@ -1,0 +1,38 @@
+// Review-only regression for #46/#49. All accounts, keys, sessions and DB state are synthetic.
+// Run in a disposable review directory beside compiled/ from the unified candidate.
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {startDurableAttachedStripeTestCalendarCheckout:start}=require('./compiled/stripe-test-durable-checkout.js');
+const now=1800000000;
+function fixture(){
+  const state={binding:'synthetic',reservation:{id:'11111111-1111-4111-8111-111111111111',status:'HELD',days:[1],multiplier:1,baseCents:100,additionalImpactCents:0,totalCents:100},intent:null,observedSessionId:null,attachedSessionId:null};
+  const copy=()=>structuredClone(state);
+  const store={async readOrCommitIntent(build){if(!state.intent)state.intent=build(state.reservation,now);return copy();},async readAuthorized(){return copy();},async recordObserved(i,sid){assert.deepEqual(i,state.intent);state.observedSessionId=sid;},async attachObserved(i,sid){assert.deepEqual(i,state.intent);assert.equal(sid,state.observedSessionId);state.attachedSessionId=sid;state.reservation.status='CHECKOUT_PENDING';}};
+  // Stripe idempotency is scoped to the authenticated account. A lost response
+  // can leave a committed session in A even if no observation reached the DB.
+  const accounts={A:new Map(),B:new Map()}, posts=[];
+  const config=(account,lose=false)=>({secretKey:'sk_test_mock_'+account,siteOrigin:'https://synthetic.example',nowEpochSeconds:now+1,request:async(url,opts)=>{
+    const map=accounts[account]; let session;
+    if(opts.method==='POST'){
+      const key=opts.headers['Idempotency-Key'];posts.push({account,key});
+      session=map.get(key);
+      if(!session){const id='cs_test_mock_'+account;session={id,url:'https://checkout.stripe.com/c/pay/'+id,mode:'payment',livemode:false,amount_total:state.intent.amountCents,currency:'usd',client_reference_id:state.reservation.id,expires_at:state.intent.expiresAtEpochSeconds,status:'open',payment_status:'unpaid',metadata:{reservation_id:state.reservation.id}};map.set(key,session);}
+      if(lose)throw Error('synthetic lost provider response');
+    }else{session=[...map.values()].find(s=>url.endsWith('/'+s.id));assert(session);}
+    return new Response(JSON.stringify(session));
+  }});
+  return {store,config,accounts,posts,state};
+}
+test('control: same TEST account retry after lost response reuses one provider session',async()=>{
+  const f=fixture();await assert.rejects(start(f.store,f.config('A',true)));
+  assert.equal(f.accounts.A.size,1);assert.equal(f.state.observedSessionId,null);
+  const result=await start(f.store,f.config('A'));
+  assert.equal(result.id,'cs_test_mock_A');assert.equal(f.accounts.A.size,1);assert.equal(f.posts[0].key,f.posts[1].key);
+});
+test('release requirement: never POST into a different TEST account for an unresolved intent',async()=>{
+  const f=fixture();await assert.rejects(start(f.store,f.config('A',true)));
+  assert.equal(f.accounts.A.size,1);assert.equal(f.state.observedSessionId,null);
+  // This must fail closed before any B POST; the current candidate does not pin account identity.
+  const outcome=await start(f.store,f.config('B')).then(result=>({result}),()=>({rejected:true}));
+  assert.deepEqual({rejected:outcome.rejected===true,accountBPosts:f.posts.filter(p=>p.account==='B').length,accountBSessions:f.accounts.B.size,attachment:f.state.attachedSessionId},{rejected:true,accountBPosts:0,accountBSessions:0,attachment:null});
+});

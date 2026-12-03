@@ -24,6 +24,9 @@ const checkout = {
   currency: "usd",
   client_reference_id: reservation.id,
   expires_at: NOW + 45 * 60,
+  status: "open",
+  payment_status: "unpaid",
+  metadata: { reservation_id: reservation.id },
 };
 const expired = {
   id: checkout.id,
@@ -67,26 +70,40 @@ describe("Stripe TEST calendar attachment and orphan recovery", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it("expires an orphan at Stripe when the private database attachment rejects", async () => {
-    const request = vi.fn<typeof fetch>(async (url, options) => {
-      if (options?.method === "POST" && String(url).endsWith("/expire")) {
-        return response(expired);
-      }
-      return response(checkout);
-    });
-    const attach = vi.fn(async () => { throw new Error("SENSITIVE_DATABASE_DETAIL"); });
-    await expect(startAttachedStripeTestCalendarCheckout(
-      reservation, { ...config, request }, attach,
-    )).rejects.toThrow("TEST checkout attachment failed; Stripe session expired safely.");
-    expect(request).toHaveBeenCalledTimes(2);
-    const [url, options] = request.mock.calls[1]!;
-    expect(url).toBe("https://api.stripe.com/v1/checkout/sessions/" + checkout.id + "/expire");
-    expect(options?.method).toBe("POST");
-    expect(new Headers(options?.headers).get("Authorization")).toBe(
-      "Bearer sk_test_synthetic_only");
+  it("never attaches or returns a URL from a terminal or mismatched creation response", async () => {
+    for (const change of [
+      { status: "expired" },
+      { status: "complete", payment_status: "paid" },
+      { metadata: { reservation_id: "different-reservation" } },
+    ]) {
+      const request = vi.fn<typeof fetch>(async () => response({ ...checkout, ...change }));
+      const attach = vi.fn(async () => ({
+        id: reservation.id,
+        status: "CHECKOUT_PENDING" as const,
+        checkout_session_id: checkout.id,
+      }));
+      await expect(startAttachedStripeTestCalendarCheckout(
+        reservation, { ...config, request }, attach,
+      )).rejects.toThrow(/matching open\/unpaid checkout/);
+      expect(attach).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(1);
+    }
   });
 
-  it("fails closed on a mismatched attachment result and never returns checkout URL", async () => {
+  it("never expires a possibly committed session after a lost database response", async () => {
+    const request = vi.fn<typeof fetch>(async (url) =>
+      response(String(url).endsWith("/expire") ? expired : checkout));
+    // The database may have committed before the response was lost.
+    const attach = vi.fn(async () => { throw new Error("CONNECTION_LOST_AFTER_COMMIT"); });
+    await expect(startAttachedStripeTestCalendarCheckout(
+      reservation, { ...config, request }, attach,
+    )).rejects.toThrow(/reconcile authoritative reservation state/);
+    expect(attach).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(String(request.mock.calls[0]?.[0])).toBe("https://api.stripe.com/v1/checkout/sessions");
+  });
+
+  it("fails closed on a mismatched attachment without expiring or returning checkout URL", async () => {
     const request = vi.fn<typeof fetch>(async (url) =>
       response(String(url).endsWith("/expire") ? expired : checkout));
     await expect(startAttachedStripeTestCalendarCheckout(
@@ -96,33 +113,77 @@ describe("Stripe TEST calendar attachment and orphan recovery", () => {
         checkout_session_id: "cs_test_wrong_session",
         status: "CHECKOUT_PENDING",
       }),
-    )).rejects.toThrow(/expired safely/);
-    expect(request).toHaveBeenCalledTimes(2);
+    )).rejects.toThrow(/reconcile authoritative reservation state/);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it("flags manual review if Stripe cannot confirm orphan expiry", async () => {
-    const request = vi.fn<typeof fetch>(async (url) =>
-      String(url).endsWith("/expire")
-        ? response({ error: { message: "NEVER_LOG_THIS" } }, 409)
-        : response(checkout));
-    await expect(startAttachedStripeTestCalendarCheckout(
-      reservation, { ...config, request },
-      async () => { throw new Error("do not expose database errors"); },
-    )).rejects.toThrow(/manual review required/);
+  it("checks Stripe ownership before expiry and confirms the terminal response", async () => {
+    const request = vi.fn<typeof fetch>(async (_url, options) =>
+      response(options?.method === "GET" ? { ...expired, status: "open" } : expired));
+    await expireOrphanedCalendarTestSession(
+      checkout.id, reservation.id, { secretKey: config.secretKey, request },
+    );
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "POST"]);
+    expect(String(request.mock.calls[1]?.[0])).toMatch(/\/expire$/);
   });
 
-  it("does not accept a completed, paid, LIVE, or mismatched Stripe expiry", async () => {
+  it("acknowledges a matching terminal unpaid session without another expiry POST", async () => {
+    const request = vi.fn<typeof fetch>(async () => response(expired));
+    await expireOrphanedCalendarTestSession(
+      checkout.id, reservation.id, { secretKey: config.secretKey, request },
+    );
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET"]);
+  });
+
+  it("requires manual review if separately established orphan expiry fails", async () => {
+    const request = vi.fn<typeof fetch>(async (_url, options) =>
+      options?.method === "GET"
+        ? response({ ...expired, status: "open" })
+        : response({ error: { message: "NEVER_LOG_THIS" } }, 409));
+    await expect(expireOrphanedCalendarTestSession(
+      checkout.id, reservation.id, { secretKey: config.secretKey, request },
+    )).rejects.toThrow(/orphan expiry failed \(HTTP 409\)/);
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "POST"]);
+  });
+
+  it("does not POST expiry for paid, LIVE, unrelated or mismatched Stripe sessions", async () => {
     for (const change of [
       { status: "complete", payment_status: "paid" },
       { livemode: true },
+      { id: "cs_test_other" },
       { client_reference_id: "different-reservation" },
       { metadata: { reservation_id: "different-reservation" } },
     ]) {
-      const request = vi.fn<typeof fetch>(async () => response({ ...expired, ...change }));
+      const request = vi.fn<typeof fetch>(async () => response({ ...expired, status: "open", ...change }));
       await expect(expireOrphanedCalendarTestSession(
         checkout.id, reservation.id, { secretKey: config.secretKey, request },
-      )).rejects.toThrow(/matching expired\/unpaid/);
+      )).rejects.toThrow(/matching unpaid TEST orphan before expiry/);
+      expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET"]);
     }
+  });
+
+  it("does not POST expiry when retrieval fails or a session is complete", async () => {
+    for (const payload of [
+      response({ error: { message: "NEVER_LOG_THIS" } }, 409),
+      response({ ...expired, status: "complete" }),
+    ]) {
+      const request = vi.fn<typeof fetch>(async () => payload);
+      await expect(expireOrphanedCalendarTestSession(
+        checkout.id, reservation.id, { secretKey: config.secretKey, request },
+      )).rejects.toThrow(/retrieval failed|not open or terminally expired/);
+      expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET"]);
+    }
+  });
+
+  it("rejects a mismatched response even after a matching open preflight", async () => {
+    const request = vi.fn<typeof fetch>(async (_url, options) =>
+      response(options?.method === "GET"
+        ? { ...expired, status: "open" }
+        : { ...expired, payment_status: "paid" }));
+    await expect(expireOrphanedCalendarTestSession(
+      checkout.id, reservation.id, { secretKey: config.secretKey, request },
+    )).rejects.toThrow(/matching expired\/unpaid/);
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(["GET", "POST"]);
   });
 
   it("rejects LIVE keys and invalid identifiers before any Stripe request", async () => {
