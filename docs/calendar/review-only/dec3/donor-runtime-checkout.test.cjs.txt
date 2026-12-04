@@ -3,10 +3,11 @@
 // No hosted route, real payment, database or ingress identity is exercised.
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {randomUUID}=require('node:crypto');
+const {createReviewNetlifyDonorAdapter}=require('./compiled/stripe-test-netlify-donor-adapter.js');
 const {createReviewDonorRuntime}=require('./compiled/stripe-test-donor-runtime.js');
 const {newCalendarCapability:token,calendarCapabilityDigest:digest}=require('./compiled/stripe-test-donor-boundary.js');
 const {calendarImpactQuote}=require('./compiled/pricing.js');
-const origin='https://synthetic.example',client='a'.repeat(64);
+const origin='https://synthetic.example',client='192.0.2.1',siteId='00000000-0000-4000-8000-000000000001',rateKey=Buffer.alloc(32,17);
 function fixture({losePost=false,failAttach=false,wrongAccount=false}={}){
  const players=Array.from({length:4},()=>token('link'));
  const links=new Set(players.map(x=>digest('link',x))), reservations=new Map(),sessions=new Map(),log=[];
@@ -68,7 +69,8 @@ function fixture({losePost=false,failAttach=false,wrongAccount=false}={}){
    return reply(id);
  };
  const handle=createReviewDonorRuntime(pool,rate,{secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_A',markerPriceId:'price_A'},request:provider});
- const send=(action,body,identity=client)=>handle(new Request(origin+'/api/calendar/test/'+action,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body)}),identity);
+ const platform=createReviewNetlifyDonorAdapter(handle,siteId,rateKey);
+ const send=(action,body,identity=client)=>platform(new Request(origin+'/api/calendar/test/'+action,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body)}),{ip:identity,site:{id:siteId}});
  async function reserve(link,attempt,days=[31],multiplier=5){return send('reserve',{link,attempt,selection:{days,multiplier,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'}});}
  return{players,send,reserve,reservations,sessions,log,posts:()=>posts,revoke:link=>revoked.add(digest('link',link))};
 }
@@ -105,4 +107,32 @@ test('failed attachment and wrong provider account deny checkout URL',async()=>{
    const s=f.reservations.get(digest('attempt',attempt)).s;assert.equal(s.reservation.status,'HELD');assert.equal(s.attachedSessionId,null);
    assert.equal(f.posts(),options.wrongAccount?0:1);if(options.wrongAccount)assert.equal(s.intent,null);
  }
+});
+
+test('platform ingress rejects absent, wrong-site and malformed context before runtime',async()=>{
+ let calls=0;const h=createReviewNetlifyDonorAdapter(async()=>{calls++;return new Response('ok');},siteId,rateKey);
+ const req=new Request(origin,{headers:{'x-forwarded-for':client,'x-nf-client-connection-ip':client}});
+ for(const ctx of [undefined,{}, {ip:client,site:{id:'other'}},{ip:'192.0.2.1, 192.0.2.2',site:{id:siteId}},{ip:'fe80::1%eth0',site:{id:siteId}},{ip:'192.000.2.1',site:{id:siteId}}]){
+  const response=await h(req,ctx);assert.equal(response.status,503);assert.equal(response.headers.get('cache-control'),'no-store');
+  assert.deepEqual(Object.keys(await response.json()),['error']);
+ }
+ assert.equal(calls,0);
+});
+test('platform context exclusively controls keyed canonical client digest',async()=>{
+ const keys=[];const secret=Buffer.from(rateKey);
+ const h=createReviewNetlifyDonorAdapter(async(_r,k)=>{keys.push(k);return new Response('ok');},siteId,secret);
+ secret.fill(0);
+ const send=(ip,header)=>h(new Request(origin,{headers:{'x-forwarded-for':header,'x-nf-client-connection-ip':header}}),{ip,site:{id:siteId}});
+ for(const [ip,header] of [[client,'1.1.1.1'],[client,'8.8.8.8'],['::ffff:192.0.2.1','8.8.8.8'],['2001:0DB8:0:0:0:0:0:1','8.8.8.8'],['2001:db8::1','1.1.1.1'],['192.0.2.2','1.1.1.1']])assert.equal((await send(ip,header)).status,200);
+ assert(keys.every(k=>/^[a-f0-9]{64}$/.test(k)));
+ assert.equal(keys[0],keys[1]);assert.equal(keys[0],keys[2]);assert.equal(keys[3],keys[4]);assert.notEqual(keys[0],keys[3]);assert.notEqual(keys[0],keys[5]);
+ const expected=require('node:crypto').createHmac('sha256',rateKey).update('aspire-calendar:test:client:v1\0').update(siteId).update('\0').update(client).digest('hex');
+ assert.equal(keys[0],expected);
+});
+test('invalid platform configuration or runtime failure fails closed',async()=>{
+ const fn=async()=>{throw Error('internal detail');};
+ for(const secret of [Buffer.alloc(31,1),Buffer.alloc(32),Buffer.alloc(33,1)])assert.throws(()=>createReviewNetlifyDonorAdapter(fn,siteId,secret));
+ assert.throws(()=>createReviewNetlifyDonorAdapter(fn,'bad',rateKey));
+ const h=createReviewNetlifyDonorAdapter(fn,siteId,rateKey),res=await h(new Request(origin),{ip:client,site:{id:siteId}});
+ assert.equal(res.status,503);assert(!((await res.text()).includes('internal detail')));
 });
