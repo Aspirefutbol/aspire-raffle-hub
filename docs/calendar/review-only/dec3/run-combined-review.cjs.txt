@@ -65,11 +65,11 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     entries.push([poolTestName,poolTest]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
-    if (sha(settlementSource) !== '2fc7ec335646e891126818530a5d4f523ed61ba23b741533158c297c631d9557' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
+    if (sha(settlementSource) !== '7275a1aed4c9601b43dfe3edb46015b91f463ee019b254cee16abd4d2f9611ae' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
     entries.push([settlementName,settlementSource]);
     const settlementTestName = 'settlement-pool.test.cjs';
     const settlementTest = fs.readFileSync(path.join(path.dirname(manifestPath),settlementTestName+'.txt'));
-    if (sha(settlementTest) !== 'e4dec3c1ef007daa30595e320f44ae7cc501e9599c372d45e03bdb4c5802b8ee' || entries.some(e=>e[0]===settlementTestName)) throw Error('Settlement pool test checksum or layout mismatch');
+    if (sha(settlementTest) !== 'd8f9eac992649ac704d2d07af596f562cd6290976e229f4c1fb81bc2387008f6' || entries.some(e=>e[0]===settlementTestName)) throw Error('Settlement pool test checksum or layout mismatch');
     entries.push([settlementTestName,settlementTest]);
   }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));

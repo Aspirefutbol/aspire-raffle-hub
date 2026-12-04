@@ -32,12 +32,12 @@ function restricted(pool:Pool,lane:Lane,db:string):PrimaryPool{
    if(rows.length!==1||r.active_role!==role||r.login_role!==role||r.db!==db||r.standby!==false||r.read_only!=='off'||r.rolcanlogin!==true||['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','rolreplication'].some(k=>r[k]!==false))throw unavailable();
   }catch{if(c)c.release(true);throw unavailable();}
   const client=c;
-  let state:'idle'|'open'|'done'='idle',released=false,failed=false,busy=false,routineAttempted=false;
+  let state:'idle'|'open'|'done'='idle',released=false,failed=false,busy=false,routineAttempted=false,routineSucceeded=false;
   return {async query(sql,params){
    const n=params?.length??0;
    if(released||failed||busy)throw unavailable();
    const begin=sql==='BEGIN ISOLATION LEVEL READ COMMITTED'&&state==='idle'&&n===0;
-   const end=(sql==='COMMIT'||sql==='ROLLBACK')&&state==='open'&&n===0;
+   const end=(sql==='ROLLBACK'||(sql==='COMMIT'&&routineSucceeded))&&state==='open'&&n===0;
    const routine=state==='open'&&!routineAttempted&&allow[lane].get(sql)===n;
    if(!begin&&!end&&!routine)throw unavailable();
    if(routine)routineAttempted=true;
@@ -45,10 +45,12 @@ function restricted(pool:Pool,lane:Lane,db:string):PrimaryPool{
    try{
     const result=await client.query(sql,params);
     if(begin)state='open';
+    if(routine)routineSucceeded=true;
     if(end)state='done';
     return {rows:result.rows.map(r=>({value:r.value}))};
    }catch{
-    // Permit rollback after a failed routine; uncertain BEGIN/COMMIT/ROLLBACK
+    // Only a successful routine permits COMMIT. A caught routine error
+    // still requires ROLLBACK; uncertain BEGIN/COMMIT/ROLLBACK
     // destroys the connection instead of returning an ambiguous session.
     if(begin||end)failed=true;
     throw unavailable();

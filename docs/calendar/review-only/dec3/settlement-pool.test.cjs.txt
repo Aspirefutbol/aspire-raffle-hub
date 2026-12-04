@@ -30,3 +30,26 @@ test('ambiguous commit destroys the connection and never retries',async()=>{
  const f=fixture({},'COMMIT');await assert.rejects(createCheckoutPrimary(f.ports.financial).transaction(tx=>tx.query(fsql,['{}'])));
  assert.equal(f.calls.filter(c=>c[1]==='COMMIT').length,1);assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,0);assert.deepEqual(f.calls.at(-1).slice(1),['release',true]);
 });
+
+test('caught settlement routine failure cannot be committed or retried, rollback remains available',async()=>{
+ for(const [lane,sql,args] of [['financial',fsql,['{}']],['expiry',esql,['synthetic','session',100,1000,'scope']]]){
+  const f=fixture({},sql);
+  await assert.rejects(createCheckoutPrimary(f.ports[lane]).transaction(async tx=>{
+   await assert.rejects(tx.query(sql,args));
+   await assert.rejects(tx.query(sql,args));
+   return {rows:[]};
+  }));
+  assert.equal(f.calls.filter(c=>c[1]===sql).length,1);
+  assert.ok(!f.calls.some(c=>c[1]==='COMMIT'));
+  assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,1);
+  assert.deepEqual(f.calls.at(-1).slice(1),['release',false]);
+ }
+});
+test('empty settlement transaction cannot commit; rollback still allowed',async()=>{
+ for(const lane of ['financial','expiry']){
+  const f=fixture();
+  await assert.rejects(createCheckoutPrimary(f.ports[lane]).transaction(async()=>({rows:[]})));
+  assert.ok(!f.calls.some(c=>c[1]==='COMMIT'));
+  assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,1);
+ }
+});
