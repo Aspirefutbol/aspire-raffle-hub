@@ -31,7 +31,7 @@ test('ambiguous commit destroys the connection and never retries',async()=>{
  assert.equal(f.calls.filter(c=>c[1]==='COMMIT').length,1);assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,0);assert.deepEqual(f.calls.at(-1).slice(1),['release',true]);
 });
 
-test('caught settlement routine failure cannot be committed or retried, rollback remains available',async()=>{
+test('caught settlement routine failure and empty callback cannot commit through primary driver',async()=>{
  for(const [lane,sql,args] of [['financial',fsql,['{}']],['expiry',esql,['synthetic','session',100,1000,'scope']]]){
   const f=fixture({},sql);
   await assert.rejects(createCheckoutPrimary(f.ports[lane]).transaction(async tx=>{
@@ -41,15 +41,33 @@ test('caught settlement routine failure cannot be committed or retried, rollback
   }));
   assert.equal(f.calls.filter(c=>c[1]===sql).length,1);
   assert.ok(!f.calls.some(c=>c[1]==='COMMIT'));
-  assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,1);
-  assert.deepEqual(f.calls.at(-1).slice(1),['release',false]);
+  // The pinned shared driver treats any COMMIT rejection as ambiguous;
+  // it deliberately destroys the connection rather than issuing ROLLBACK.
+  assert.ok(!f.calls.some(c=>c[1]==='ROLLBACK'));
+  assert.deepEqual(f.calls.at(-1).slice(1),['release',true]);
+  const empty=fixture();
+  await assert.rejects(createCheckoutPrimary(empty.ports[lane]).transaction(async()=>({rows:[]})));
+  assert.ok(!empty.calls.some(c=>c[1]==='COMMIT'||c[1]==='ROLLBACK'));
+  assert.deepEqual(empty.calls.at(-1).slice(1),['release',true]);
  }
 });
-test('empty settlement transaction cannot commit; rollback still allowed',async()=>{
- for(const lane of ['financial','expiry']){
-  const f=fixture();
-  await assert.rejects(createCheckoutPrimary(f.ports[lane]).transaction(async()=>({rows:[]})));
-  assert.ok(!f.calls.some(c=>c[1]==='COMMIT'));
-  assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,1);
+test('restricted port allows explicit rollback after denied commit without forwarding it',async()=>{
+ for(const [lane,sql,args] of [['financial',fsql,['{}']],['expiry',esql,['synthetic','session',100,1000,'scope']]]){
+  for(const attempt of [true,false]){
+   const f=fixture({},sql),client=await f.ports[lane].connect();
+   try{
+    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    if(attempt){
+     await assert.rejects(client.query(sql,args));
+     await assert.rejects(client.query(sql,args));
+    }
+    await assert.rejects(client.query('COMMIT'));
+    await client.query('ROLLBACK');
+   }finally{client.release();}
+   assert.equal(f.calls.filter(c=>c[1]===sql).length,attempt?1:0);
+   assert.ok(!f.calls.some(c=>c[1]==='COMMIT'));
+   assert.equal(f.calls.filter(c=>c[1]==='ROLLBACK').length,1);
+   assert.deepEqual(f.calls.at(-1).slice(1),['release',false]);
+  }
  }
 });

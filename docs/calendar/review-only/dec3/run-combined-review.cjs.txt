@@ -69,7 +69,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     entries.push([settlementName,settlementSource]);
     const settlementTestName = 'settlement-pool.test.cjs';
     const settlementTest = fs.readFileSync(path.join(path.dirname(manifestPath),settlementTestName+'.txt'));
-    if (sha(settlementTest) !== 'd8f9eac992649ac704d2d07af596f562cd6290976e229f4c1fb81bc2387008f6' || entries.some(e=>e[0]===settlementTestName)) throw Error('Settlement pool test checksum or layout mismatch');
+    if (sha(settlementTest) !== '4c01617ca0d25de9817a3265ad0a2a37cf95bfc40c711143fec0e704278841bf' || entries.some(e=>e[0]===settlementTestName)) throw Error('Settlement pool test checksum or layout mismatch');
     entries.push([settlementTestName,settlementTest]);
   }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
