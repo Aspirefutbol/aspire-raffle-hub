@@ -1,0 +1,68 @@
+const {test}=require('node:test'); const assert=require('node:assert/strict');
+const {randomUUID,randomBytes,createHash,createHmac}=require('node:crypto');
+const {calendarImpactQuote}=require('./compiled/pricing.js');
+const {createReviewPostgresStore}=require('./compiled/stripe-test-postgres-store.js');
+const {startDurableAttachedStripeTestCalendarCheckout:start}=require('./compiled/stripe-test-durable-checkout.js');
+const {commitAccountBoundFinancialEvent:commit}=require('./compiled/stripe-test-financial-scope.js');
+const {createScopedFinancialStore}=require('./compiled/stripe-test-financial-store.js');
+// REVIEW ONLY: scoped four-player journey. Synthetic provider and transaction model, NOT SQL or actual Stripe.
+// Legacy journey remains in the original manifest for historical compatibility only.
+// Gross paid history and quarantined reversals are NOT net revenue or net progress.
+const now=1800000000, secret='whsec_'+randomBytes(32).toString('hex');
+const digest=x=>createHash('sha256').update(x).digest('hex');
+const token=()=>digest(randomBytes(32));
+function fixture(){
+ const players=Array.from({length:4},()=>({link:token(),occupied:new Map(),paid:new Set(),revoked:false}));
+ const attempts=new Map(), sessions=new Map(), receipts=new Map(), review=new Set(), events=new Map(), bindings=new Map(); const scope='test:acct_A:price_A'; let serial=Promise.resolve(), posts=0;
+ const lock=fn=>{const p=serial.then(fn);serial=p.catch(()=>{});return p};
+ function reserve(player,day,m){if(player.revoked||player.occupied.has(day))throw Error('unavailable');const q=calendarImpactQuote([day],m);const attempt=token(),id=randomUUID(); const r={player,day,attempt,revoked:false,s:{binding:randomUUID(),epoch:now,heldUntil:now+900,reservation:{id,status:'HELD',days:[day],multiplier:m,baseCents:q.baseCents,additionalImpactCents:q.additionalImpactCents,totalCents:q.totalCents},intent:null,providerScope:null,observedSessionId:null,attachedSessionId:null}};attempts.set(attempt,r);player.occupied.set(day,r);return r;}
+ const db={transaction:fn=>lock(async()=>{let original,working;const out=await fn({query:async(sql,args)=>{const [link,attempt,action,raw,sid,ps]=args;const r=attempts.get(attempt);if(!r||r.player.link!==link||r.revoked||r.player.revoked)throw Error('denied');if(!original){original=r;working=structuredClone(r.s)}assert.equal(original,r);if(sql.includes('durable_checkout_write')){const i=JSON.parse(raw);if(action==='intent'){if(working.intent){assert.deepEqual(working.intent,i);assert.equal(working.providerScope,ps);}else{working.intent=i;working.providerScope=ps;}}else {assert.equal(ps,working.providerScope);assert.deepEqual(i,working.intent);if(action==='observe'){assert(!working.observedSessionId||working.observedSessionId===sid);working.observedSessionId=sid;}else if(action==='attach'){assert.equal(working.observedSessionId,sid);working.attachedSessionId=sid;working.reservation.status='CHECKOUT_PENDING';}else throw Error('unexpected');}}else assert(sql.includes('durable_checkout_snapshot'));return{rows:[{value:structuredClone(working)}]}}});if(original)original.s=working;return out;})};
+ function store(r,player=r.player){return createReviewPostgresStore(db,{linkDigest:player.link,attemptDigest:r.attempt})}
+ const config={secretKey:'sk_test_synthetic',providerScope:{accountId:'acct_A',markerPriceId:'price_A'},siteOrigin:'https://synthetic.example',nowEpochSeconds:now,request:async(url,opts)=>{if(url.endsWith('/account'))return new Response(JSON.stringify({object:'account',id:'acct_A'}));if(url.endsWith('/prices/price_A'))return new Response(JSON.stringify({object:'price',id:'price_A',livemode:false}));if(url.includes('/events/')){const event=events.get(url.split('/').at(-1));return event?new Response(JSON.stringify(event)):new Response('{}',{status:404});}if(opts.method==='POST'){posts++;const body=new URLSearchParams(opts.body);const id=body.get('client_reference_id');const r=[...attempts.values()].find(x=>x.s.reservation.id===id);assert(r?.s.intent,'provider POST after committed intent');assert.equal(opts.body,r.s.intent.body);assert.equal(opts.headers['Idempotency-Key'],r.s.intent.idempotencyKey);const sid='cs_test_'+id.replaceAll('-','');if(!sessions.has(sid))sessions.set(sid,{r,id:sid,pi:'pi_'+id.replaceAll('-',''),charge:'ch_'+id.replaceAll('-',''),body:opts.body,status:'open',payment_status:'unpaid'});else assert.equal(sessions.get(sid).body,opts.body);return reply(sessions.get(sid));}const s=sessions.get(url.split('/').at(-1));assert(s);assert.equal(s.r.s.attachedSessionId,s.id,'GET after committed attachment');return reply(s);}};
+ function reply(s){const i=s.r.s.intent;return new Response(JSON.stringify({id:s.id,url:'https://checkout.stripe.com/c/pay/'+s.id,mode:'payment',livemode:false,amount_total:i.amountCents,currency:'usd',client_reference_id:i.reservationId,expires_at:i.expiresAtEpochSeconds,status:s.status,payment_status:s.payment_status,metadata:{reservation_id:i.reservationId}}));}
+ // Simulate the scoped SQL receipt and immutable payment binding. This is not a
+ // SQL implementation; no assertion here proves the actual lock, RLS or grants.
+ const financial=createScopedFinancialStore({transaction:fn=>lock(async()=>{
+   let pending;
+   const out=await fn({query:async(sql,args)=>{
+     assert.equal(sql,'select calendar_private.commit_scoped_test_financial($1::jsonb) as value');
+     const f=JSON.parse(args[0]); assert.equal(f.providerScope,scope);
+     const key=f.providerScope+':'+f.eventId, piKey=f.providerScope+':'+f.paymentIntentId;
+     const old=receipts.get(key);
+     if(old){assert.deepEqual(old.fact,f);return{rows:[{value:{...old.receipt,outcome:f.kind==='completed'&&review.has(piKey)?'historical':old.receipt.outcome,replayed:true}}]};}
+     const session=[...sessions.values()].find(x=>x.pi===f.paymentIntentId);
+     let outcome, apply=()=>{};
+     if(f.kind==='completed'){
+       assert(session,'unknown completion');const r=session.r;
+       assert.equal(r.s.providerScope,scope);assert.equal(r.s.attachedSessionId,session.id);
+       assert.equal(f.reservationId,r.s.reservation.id);assert.equal(f.sessionId,session.id);assert.equal(f.amountCents,r.s.intent.amountCents);
+       const binding={reservationId:f.reservationId,sessionId:f.sessionId,amountCents:f.amountCents};
+       if(bindings.has(piKey))assert.deepEqual(bindings.get(piKey),binding);else assert.notEqual(r.s.reservation.status,'PAID');
+       outcome=review.has(piKey)||r.s.reservation.status==='PAID'?'historical':'paid';
+       apply=()=>{bindings.set(piKey,binding);if(outcome==='paid'){r.player.paid.add(r.day);r.s.reservation.status='PAID';}};
+     }else{
+       // Quarantine even unbound reversals. Never erase historical PAID or reopen inventory.
+       outcome='quarantined';apply=()=>review.add(piKey);
+     }
+     const receipt={providerScope:scope,eventId:f.eventId,paymentIntentId:f.paymentIntentId,kind:f.kind,outcome,replayed:false};
+     pending=()=>{apply();receipts.set(key,{fact:f,receipt});};
+     return {rows:[{value:receipt}]};
+   }});
+   if(pending)pending();return out;
+ })});
+ function canonical(e){const full={...e,object:'event',created:now,api_version:'2025-02-24.acacia'};events.set(full.id,structuredClone(full));return structuredClone(full);}
+ function completed(s,id='evt_'+s.pi.slice(3)){return canonical({id,type:'checkout.session.completed',livemode:false,data:{object:{id:s.id,livemode:false,mode:'payment',payment_status:'paid',amount_total:s.r.s.intent.amountCents,currency:'usd',client_reference_id:s.r.s.reservation.id,metadata:{reservation_id:s.r.s.reservation.id},payment_intent:s.pi}}});}
+ function refund(s){return canonical({id:'evt_refund'+s.pi.slice(3),type:'refund.created',livemode:false,data:{object:{object:'refund',id:'re_'+s.pi.slice(3),payment_intent:s.pi,charge:s.charge,amount:100,currency:'usd',status:'succeeded'}}});}
+ function dispute(s){const e=refund(s);e.id='evt_dispute'+s.pi.slice(3);e.type='charge.dispute.created';Object.assign(e.data.object,{object:'dispute',id:'du_'+s.pi.slice(3),status:'needs_response'});return canonical(e);}
+ function send(e,tamper=false){const raw=JSON.stringify(e);const sig=`t=${now},v1=${createHmac('sha256',secret).update(`${now}.${raw}`).digest('hex')}`;return commit(tamper?raw+' ':raw,sig,secret,config,financial,now);}
+ return {players,reserve,store,config,sessions,receipts,completed,refund,dispute,send,canonical,review,bindings,posts:()=>posts};
+}
+for(let m=1;m<=5;m++)test(`four players, every day 1–31, multiplier ${m}x (124 journeys)`,async()=>{const f=fixture();for(const p of f.players){for(let day=1;day<=31;day++){const r=f.reserve(p,day,m);assert.equal(r.s.reservation.status,'HELD');const result=await start(f.store(r),f.config);assert.equal(r.s.reservation.status,'CHECKOUT_PENDING');assert(!p.paid.has(day));const s=f.sessions.get(result.id);assert.equal(s.r.s.intent.amountCents,day*100*m);assert.equal((await f.send(f.completed(s))).outcome,'paid');assert(p.paid.has(day));assert((await f.send(f.completed(s))).replayed);assert.equal(p.paid.size,day);}assert.equal(p.occupied.size,31);}assert.equal(f.sessions.size,124);assert.equal(f.receipts.size,124);});
+test('wrong player, revoked link, and duplicate day fail closed',async()=>{const f=fixture(),[a,b]=f.players,r=f.reserve(a,3,1);assert.throws(()=>f.reserve(a,3,1));await assert.rejects(start(f.store(r,b),f.config));assert.equal(f.posts(),0);a.revoked=true;await assert.rejects(start(f.store(r),f.config));assert.equal(f.posts(),0)});
+test('concurrent same attempt returns one session; forged and altered events cannot credit',async()=>{const f=fixture(),[p]=f.players,r=f.reserve(p,31,5);const [a,b]=await Promise.all([start(f.store(r),f.config),start(f.store(r),f.config)]);assert.equal(a.id,b.id);assert.equal(f.sessions.size,1);const s=f.sessions.get(a.id),e=f.completed(s);await assert.rejects(f.send(e,true));e.data.object.amount_total++;await assert.rejects(f.send(e));assert.equal(p.paid.size,0);await f.send(f.completed(s));assert.equal(p.paid.size,1)});
+test('refund and dispute quarantine gross paid history; historical replay cannot reopen day',async()=>{const f=fixture(),[p]=f.players;for(const kind of ['refund','dispute']){const day=kind==='refund'?2:3,r=f.reserve(p,day,1),x=await start(f.store(r),f.config),s=f.sessions.get(x.id);await f.send(f.completed(s));await f.send(f[kind](s));assert(p.paid.has(day));assert.equal(r.s.reservation.status,'PAID');assert(p.occupied.has(day));assert.equal((await f.send(f.completed(s))).outcome,'historical');assert.throws(()=>f.reserve(p,day,1));}});
+test('lost provider creation response recovers one session with exact persisted intent',async()=>{const f=fixture(),[p]=f.players,r=f.reserve(p,8,2);let lost=false;const conf={...f.config,request:async(u,o)=>{const response=await f.config.request(u,o);if(o.method==='POST'&&!lost){lost=true;throw Error('lost provider response');}return response;}};await assert.rejects(start(f.store(r),conf));const intent=structuredClone(r.s.intent);assert.equal(f.sessions.size,1);assert.equal(r.s.reservation.status,'HELD');const out=await start(f.store(r),{...conf,nowEpochSeconds:now+60});assert.deepEqual(r.s.intent,intent);assert.equal(f.sessions.size,1);assert.equal(f.posts(),2);await f.send(f.completed(f.sessions.get(out.id)));assert(p.paid.has(8));});
+test('expired and already paid provider sessions do not return checkout URL or credit on redirect',async()=>{const f=fixture(),[p]=f.players,r=f.reserve(p,9,1);const out=await start(f.store(r),f.config);const s=f.sessions.get(out.id);s.status='expired';await assert.rejects(start(f.store(r),f.config));assert.equal(p.paid.size,0);assert(p.occupied.has(9));s.status='complete';s.payment_status='paid';await assert.rejects(start(f.store(r),f.config));assert.equal(p.paid.size,0);await f.send(f.completed(s));assert(p.paid.has(9));});
+
+test('reversal before completion remains historical and cannot reopen inventory',async()=>{const f=fixture(),[p]=f.players,r=f.reserve(p,12,2);const out=await start(f.store(r),f.config),s=f.sessions.get(out.id);assert.equal((await f.send(f.refund(s))).outcome,'quarantined');assert.equal((await f.send(f.completed(s))).outcome,'historical');assert.equal(r.s.reservation.status,'CHECKOUT_PENDING');assert(!p.paid.has(12));assert(p.occupied.has(12));assert.throws(()=>f.reserve(p,12,2));});
+test('unbound reversal is quarantined without adopting a player',async()=>{const f=fixture();const e=f.canonical({id:'evt_unknown_reversal',type:'refund.created',livemode:false,data:{object:{object:'refund',id:'re_unknown',payment_intent:'pi_unknown',charge:'ch_unknown',amount:100,currency:'usd',status:'succeeded'}}});assert.equal((await f.send(e)).outcome,'quarantined');assert.equal(f.bindings.size,0);assert.equal(f.receipts.size,1);assert(f.players.every(p=>p.paid.size===0&&p.occupied.size===0));});
