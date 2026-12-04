@@ -57,11 +57,11 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     entries.push([ingressName, ingressSource]);
     const poolName = 'candidate/lib/calendar/stripe-test-donor-pool-mount.ts';
     const poolSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-donor-pool-mount.ts.txt'));
-    if (sha(poolSource) !== '317cfa4d49c8e534d851a13999456b5b5d93e03309897c8c3ddedfa8503d3422' || entries.some(e=>e[0]===poolName)) throw Error('Pool mount source checksum or layout mismatch');
+    if (sha(poolSource) !== 'd7d65d36356b21a7a7bfca886ab7556d369c9214b7d3540489ef7145379008d8' || entries.some(e=>e[0]===poolName)) throw Error('Pool mount source checksum or layout mismatch');
     entries.push([poolName,poolSource]);
     const poolTestName = 'donor-pool-mount.test.cjs';
     const poolTest = fs.readFileSync(path.join(path.dirname(manifestPath),poolTestName+'.txt'));
-    if (sha(poolTest) !== '6662e1b1faba76e06afed304cdb1c1c1ff6ae7dc48f8f59b85657f884ed5b297' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
+    if (sha(poolTest) !== 'd2d1bc2c9ac5faca7797ae938280ef20e0e73c43110efcd418e6a1feed4f0754' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
     entries.push([poolTestName,poolTest]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
