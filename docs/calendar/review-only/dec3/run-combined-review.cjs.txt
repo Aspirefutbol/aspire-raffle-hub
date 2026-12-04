@@ -41,6 +41,12 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     if (sha(sidecar) !== 'a18477fdd5408fe0f43a5793a5044df818f6b6d5033ae0d36151d13073595031' ||
         entries.some(e=>e[0]===name)) throw Error('Composed financial test checksum or layout mismatch');
     entries.push([name, sidecar]);
+    // Required scoped four-player journey; the original journey is an unscoped
+    // compatibility suite only and cannot establish scoped settlement acceptance.
+    const journeyName = 'scoped-journey.test.cjs';
+    const journey = fs.readFileSync(path.join(path.dirname(manifestPath), journeyName + '.txt'));
+    if (sha(journey) !== '46ef61ad4a8468c2db1cd484dc97eb0fe77ce231fffa4dcee2f10f7b7660f8ce' || entries.some(e=>e[0]===journeyName)) throw Error('Scoped journey checksum or layout mismatch');
+    entries.push([journeyName, journey]);
   }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
   const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
@@ -59,7 +65,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
     const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
-    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length};
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs')};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 module.exports={run};
