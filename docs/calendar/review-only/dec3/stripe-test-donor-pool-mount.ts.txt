@@ -1,0 +1,59 @@
+import {createReviewDonorRuntime} from './stripe-test-donor-runtime';
+import {createReviewNetlifyDonorAdapter,type PlatformContext} from './stripe-test-netlify-donor-adapter';
+import type {PrimaryPool} from './checkout-primary-driver';
+import type {RatePort} from './stripe-test-donor-rate';
+import type {AccountBoundStripeTestConfig} from './stripe-test-provider-scope';
+
+// REVIEW ONLY: proposed native Netlify function composition. Do not register,
+// instantiate with real credentials, or grant these proposed roles before approval.
+export const donorMountPaths=['/api/calendar/test/reserve','/api/calendar/test/checkout'] as const;
+const donorRole='calendar_test_donor_runtime',rateRole='calendar_test_rate_runtime';
+type Endpoint={host:string;database:string;ca:string;donorPassword:string;ratePassword:string};
+type PoolOptions={host:string;port:5432;database:string;user:string;password:string;ssl:{rejectUnauthorized:true;ca:string};max:2;connectionTimeoutMillis:3000;idleTimeoutMillis:10000;statement_timeout:5000;lock_timeout:3000;idle_in_transaction_session_timeout:10000;options:string;application_name:string};
+type Row=Record<string,unknown>;
+type Client={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>;release(destroy?:boolean):void};
+type Pool={connect():Promise<Client>};
+type PoolFactory=(options:PoolOptions)=>Pool;
+const unavailable=()=>Error('TEST database runtime unavailable.');
+const roleQuery="select current_user::text as active_role, session_user::text as login_role, current_database() as db, pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as read_only, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication from pg_catalog.pg_roles r where r.rolname=current_user";
+function poolOptions(e:Endpoint,role:string,password:string):PoolOptions {
+ return {host:e.host,port:5432,database:e.database,user:role,password,ssl:{rejectUnauthorized:true,ca:e.ca},max:2,connectionTimeoutMillis:3000,idleTimeoutMillis:10000,statement_timeout:5000,lock_timeout:3000,idle_in_transaction_session_timeout:10000,options:'-c search_path=pg_catalog',application_name:'aspire-calendar-test-'+role};
+}
+async function verified(pool:Pool,role:string,db:string):Promise<Client>{
+ let c:Client|undefined;
+ try{
+  c=await pool.connect();const {rows}=await c.query(roleQuery);
+  const r=rows[0];
+  if(rows.length!==1||r.active_role!==role||r.login_role!==role||r.db!==db||r.standby!==false||r.read_only!=='off'||['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','rolreplication'].some(k=>r[k]!==false))throw unavailable();
+  return c;
+ }catch{if(c)c.release(true);throw unavailable();}
+}
+export function createReviewDonorPoolPorts(factory:PoolFactory,e:Endpoint):{primary:PrimaryPool;rate:RatePort}{
+ // Explicit TEST endpoint supplied by a future approved deployment manifest.
+ // TLS hostname verification is mandatory. No URI parsing or ambient PG config.
+ if(!/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(e.host)||!e.host.includes('.')||!e.ca.includes('-----BEGIN CERTIFICATE-----')||! /^[a-zA-Z0-9_]{1,63}$/.test(e.database)||e.donorPassword.length<20||e.ratePassword.length<20||e.donorPassword===e.ratePassword)throw unavailable();
+ const db=e.database;
+ const primaryPool=factory(poolOptions(e,donorRole,e.donorPassword));
+ const ratePool=factory(poolOptions(e,rateRole,e.ratePassword));
+ if(primaryPool===ratePool)throw unavailable();
+ const primary:PrimaryPool={async connect(){
+  const c=await verified(primaryPool,donorRole,db);
+  return {async query(sql,params){const result=await c.query(sql,params);return {rows:result.rows.map(r=>({value:r.value}))};},release(destroy){c.release(destroy);}};
+ }};
+ const rate:RatePort={async query(sql,args){
+  // Only the exact limiter statement; never route arbitrary SQL through this role.
+  if(sql!=='select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted'||args.length!==3)throw unavailable();
+  const c=await verified(ratePool,rateRole,db);
+  let destroy=true;
+  try{const {rows}=await c.query(sql,[...args]);destroy=false;return {rows:rows.map(r=>({admitted:r.admitted}))};}
+  catch{throw unavailable();}finally{c.release(destroy);}
+ }};
+ return {primary,rate};
+}
+export function createReviewNetlifyDonorMount(factory:PoolFactory,endpoint:Endpoint,config:AccountBoundStripeTestConfig,expectedSiteId:string,rateKey:Uint8Array){
+ const {primary,rate}=createReviewDonorPoolPorts(factory,endpoint);
+ const handler=createReviewNetlifyDonorAdapter(createReviewDonorRuntime(primary,rate,config),expectedSiteId,rateKey);
+ // Future platform entrypoint: export this handler and exact donorMountPaths.
+ // Never pass a context reconstructed from HTTP input. No live mount in this file.
+ return (request:Request,context:PlatformContext|undefined)=>handler(request,context);
+}
