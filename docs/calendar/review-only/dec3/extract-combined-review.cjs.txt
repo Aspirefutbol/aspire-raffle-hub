@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const EXPECTED = '642d0cb8a25e1f4037ee0db1d5b3efc5b054d1be1897895e57af6a4a24fa0283';
+const EXPECTED = '449d7419823542c4d233c25accb0872008d16742ba68b689da4252578b4e7f4f';
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function extract(raw, expected) {
   if (sha(raw) !== expected) throw Error('Combined manifest checksum mismatch');
