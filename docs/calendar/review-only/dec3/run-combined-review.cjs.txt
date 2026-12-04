@@ -47,6 +47,10 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const journey = fs.readFileSync(path.join(path.dirname(manifestPath), journeyName + '.txt'));
     if (sha(journey) !== '46ef61ad4a8468c2db1cd484dc97eb0fe77ce231fffa4dcee2f10f7b7660f8ce' || entries.some(e=>e[0]===journeyName)) throw Error('Scoped journey checksum or layout mismatch');
     entries.push([journeyName, journey]);
+    const donorName = 'donor-runtime-checkout.test.cjs';
+    const donorTest = fs.readFileSync(path.join(path.dirname(manifestPath), donorName + '.txt'));
+    if (sha(donorTest) !== 'df1ec7aa55111a8c9d80354baf5a780ec036ec8b2fc7ba925d0cf1cdebe055ed' || entries.some(e=>e[0]===donorName)) throw Error('Donor runtime checkout checksum or layout mismatch');
+    entries.push([donorName, donorTest]);
   }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
   const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
