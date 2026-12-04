@@ -1,0 +1,52 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {createReviewCalendarComposition,proposedFinancialPath}=require('./compiled/stripe-test-calendar-composition');
+const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example',ctx={site:{id:site},ip:'192.0.2.1'};
+const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
+const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
+const key=Buffer.alloc(32,17),secret='whsec_synthetic',rate='select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted';
+function fixture(){
+ const options=[],queries=[],ended=[];
+ const factory=o=>{options.push(o);return {async connect(){return {async query(q,args){queries.push([o.user,q,args]);if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false}]};if(q===rate)return {rows:[{admitted:true}]};assert.fail('unexpected SQL');},release(){}};},async end(){ended.push(o.user);}};};
+ return {factory,options,queries,ended};
+}
+const build=(f,e=endpoint)=>createReviewCalendarComposition(f.factory,e,config,secret,site,key);
+const reserve='/api/calendar/test/reserve';
+const req=(p,headers={})=>new Request(origin+p,{method:'POST',headers:{origin,'content-type':'application/json',...headers},body:'{}'});
+test('unified proposal constructs four distinct pools, rejects cross-pair duplicate credentials before construction',async()=>{
+ const f=fixture();
+ await assert.rejects(build(f,{...endpoint,expiryPassword:endpoint.donorPassword}));
+ assert.equal(f.options.length,0);
+ const c=await build(f);
+ assert.equal(new Set(f.options.map(o=>o.user)).size,4);
+ assert.equal(new Set(f.options.map(o=>o.password)).size,4);
+ assert.equal(f.options.reduce((n,o)=>n+o.max,0),8);
+ assert.ok(f.options.every(o=>o.ssl.rejectUnauthorized));
+ await c.close();await c.close();assert.equal(f.ended.length,4);
+});
+test('shared pool across donor and settlement roles fails construction and cleans unique pools once',async()=>{
+ const f=fixture();let first,count=0;
+ const factory=o=>{count++;if(count===3)return first;const p=f.factory(o);if(count===1)first=p;return p;};
+ await assert.rejects(createReviewCalendarComposition(factory,endpoint,config,secret,site,key));
+ assert.equal(f.ended.length,2);assert.equal(new Set(f.ended).size,2);
+});
+test('exact site and path dispatch keeps expiry private and rejects missing raw signature before SQL',async()=>{
+ const f=fixture(),c=await build(f);
+ try{
+  assert.equal((await c.handle(req(reserve),undefined)).status,503);
+  assert.equal((await c.handle(req(proposedFinancialPath),{site:{id:'other'}})).status,503);
+  assert.equal((await c.handle(req('/api/calendar/test/expiry'),ctx)).status,404);
+  assert.equal((await c.handle(req(proposedFinancialPath+'?x=1'),ctx)).status,404);
+  assert.equal((await c.handle(req(proposedFinancialPath),ctx)).status,400);
+  assert.equal(f.queries.length,0);
+  assert.equal((await c.handle(req(reserve),ctx)).status,400);
+  assert.equal(f.queries.filter(x=>x[1]===rate).length,1);
+  assert.ok(f.queries.every(x=>x[0]==='calendar_test_rate_runtime'));
+ }finally{await c.close();}
+ assert.equal((await c.handle(req(reserve),ctx)).status,503);
+});
+test('construction failure closes previously allocated pools without forwarding error details',async()=>{
+ const f=fixture();let count=0;
+ await assert.rejects(createReviewCalendarComposition(o=>{if(++count===4)throw Error('synthetic private detail');return f.factory(o);},endpoint,config,secret,site,key),{message:'TEST calendar composition unavailable.'});
+ assert.equal(f.ended.length,3);
+});

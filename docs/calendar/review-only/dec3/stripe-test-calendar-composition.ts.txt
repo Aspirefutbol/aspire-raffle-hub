@@ -1,0 +1,74 @@
+import {createReviewNetlifyDonorMount,donorMountPaths} from './stripe-test-donor-pool-mount';
+import {createReviewSettlementComposition} from './stripe-test-settlement-pool';
+import type {PlatformContext} from './stripe-test-netlify-donor-adapter';
+import type {AccountBoundStripeTestConfig} from './stripe-test-provider-scope';
+
+// REVIEW ONLY: unified native-function composition proposal, not a mounted
+// function, scheduler or actual PostgreSQL driver. No ambient credentials.
+// The expiry pool is constructed but no HTTP or worker selector is exposed.
+type DonorFactory=Parameters<typeof createReviewNetlifyDonorMount>[0];
+type ManagedPool=ReturnType<DonorFactory>&{end():Promise<void>};
+type Factory=(options:Parameters<DonorFactory>[0])=>ManagedPool;
+type Endpoint=Parameters<typeof createReviewNetlifyDonorMount>[1]&Parameters<typeof createReviewSettlementComposition>[1];
+export const proposedFinancialPath='/api/calendar/test/financial-webhook';
+const unavailable=()=>Error('TEST calendar composition unavailable.');
+const reply=(status:number)=>new Response(null,{status,headers:{'cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});
+export async function createReviewCalendarComposition(factory:Factory,endpoint:Endpoint,input:AccountBoundStripeTestConfig,webhookSecret:string,siteId:string,rateKey:Uint8Array){
+ const e={...endpoint};
+ const passwords=[e.donorPassword,e.ratePassword,e.financialPassword,e.expiryPassword];
+ const accountId=input.providerScope?.accountId,markerPriceId=input.providerScope?.markerPriceId;
+ if(passwords.some(p=>typeof p!=='string'||p.length<20)||new Set(passwords).size!==4||
+ !/^sk_test_[A-Za-z0-9_]+$/.test(input.secretKey)||!/^whsec_[A-Za-z0-9_]{8,}$/.test(webhookSecret)||
+ !/^acct_[A-Za-z0-9]+$/.test(accountId??'')||!/^price_[A-Za-z0-9]+$/.test(markerPriceId??'')||
+ ('test:'+accountId+':'+markerPriceId).length>256||
+ !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(siteId)||
+ !(rateKey instanceof Uint8Array)||rateKey.length!==32||rateKey.every(b=>b===0))throw unavailable();
+ const origin=new URL(input.siteOrigin);
+ if(origin.protocol!=='https:'||origin.origin!==input.siteOrigin)throw unavailable();
+ const config:AccountBoundStripeTestConfig=Object.freeze({secretKey:input.secretKey,siteOrigin:input.siteOrigin,request:input.request??fetch,providerScope:Object.freeze({accountId,markerPriceId})});
+ const pools=new Set<ManagedPool>();
+ const guarded:DonorFactory=o=>{
+  if(o.max!==2||pools.size>=4)throw unavailable();
+  const p=factory(o);
+  if(!p||typeof p.connect!=='function'||typeof p.end!=='function'||pools.has(p))throw unavailable();
+  pools.add(p);return p;
+ };
+ const endAll=async()=>{
+  const results=await Promise.allSettled([...pools].map(async p=>p.end()));
+  if(results.some(r=>r.status==='rejected'))throw unavailable();
+ };
+ try{
+  const donor=createReviewNetlifyDonorMount(guarded,e,config,siteId,rateKey);
+  const settlement=createReviewSettlementComposition(guarded,e,config,webhookSecret);
+  if(pools.size!==4)throw unavailable();
+  let stopping=false,shutdown:Promise<void>|undefined;
+  const inflight=new Set<Promise<Response>>();
+  const dispatch=async(request:Request,context:PlatformContext|undefined)=>{
+   try{
+    if(context?.site?.id!==siteId)return reply(503);
+    const url=new URL(request.url);
+    if(url.origin!==config.siteOrigin||url.search||url.hash)return reply(404);
+    if(donorMountPaths.some(p=>p===url.pathname))return await donor(request,context);
+    // Stripe signature verification remains inside the original raw-body
+    // financial ingress. Never clone, read or rewrite its Request body.
+    if(url.pathname===proposedFinancialPath)return await settlement.financial(request);
+    return reply(404);
+   }catch{return reply(503);}
+  };
+  return {
+   handle(request:Request,context:PlatformContext|undefined):Promise<Response>{
+    if(stopping)return Promise.resolve(reply(503));
+    const p=dispatch(request,context);inflight.add(p);
+    void p.then(()=>inflight.delete(p),()=>inflight.delete(p));
+    return p;
+   },
+   close():Promise<void>{
+    if(!shutdown){stopping=true;shutdown=(async()=>{await Promise.allSettled([...inflight]);await endAll();})();}
+    return shutdown;
+   }
+  };
+ }catch{
+  try{await endAll();}catch{/* do not disclose connection details */}
+  throw unavailable();
+ }
+}
