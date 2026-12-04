@@ -1,0 +1,61 @@
+'use strict';
+// REVIEW ONLY. Never mount routes, run SQL, install dependencies or call providers.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const cp = require('node:child_process');
+const EXPECTED = '7201edd562cb9df8f3fa3594b7ba627e70f152730ee9b22afa6df4407ed4d2e7';
+const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+const guard = `
+'use strict';
+const deny = () => { throw Error('External network disabled in combined review'); };
+for (const name of ['node:http','node:https']) {
+  const m = require(name); m.request = deny; m.get = deny;
+}
+const net = require('node:net'); net.connect = deny; net.createConnection = deny; net.Socket.prototype.connect = deny;
+require('node:tls').connect = deny;
+require('node:dgram').createSocket = deny;
+for (const name of ['node:dns','node:dns/promises']) {
+  const m = require(name); for (const key of Object.keys(m)) if (/^(lookup|resolve|reverse)/.test(key) && typeof m[key] === 'function') m[key] = deny;
+}
+globalThis.fetch = deny;
+`;
+function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 39) {
+  const raw = fs.readFileSync(manifestPath);
+  if (sha(raw) !== expected) throw Error('Exact manifest digest mismatch');
+  const m = JSON.parse(raw.toString('utf8'));
+  if (m.version !== 1 || !m.files || Array.isArray(m.files) || Object.keys(m.files).length !== expectedCount) throw Error('Unexpected manifest layout');
+  const entries = Object.entries(m.files).map(([name, v]) => {
+    if (!/^(?:candidate\/lib\/calendar\/[a-z0-9-]+\.ts|sql-review\/[a-zA-Z0-9_.-]+|[a-z0-9-]+\.test\.cjs)$/.test(name) || name.includes('..')) throw Error('Unsafe path');
+    if (!v || typeof v.base64 !== 'string' || !/^[a-f0-9]{64}$/.test(v.sha256)) throw Error('Bad source entry');
+    const b = Buffer.from(v.base64, 'base64');
+    if (b.toString('base64') !== v.base64 || sha(b) !== v.sha256) throw Error('Source checksum mismatch');
+    return [name, b];
+  });
+  const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
+  const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
+  if (!sources.length || !tests.length) throw Error('Missing runtime sources or tests');
+  const tsc = fs.realpathSync(compiler), types = fs.realpathSync(typesRoot);
+  if (!fs.statSync(tsc).isFile() || !fs.existsSync(path.join(types, 'node', 'index.d.ts'))) throw Error('Provide installed TypeScript compiler and real @types/node directory');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'aspire-combined-offline-'));
+  try {
+    for (const [name, data] of entries) {
+      const target = path.join(temp,name); fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700}); fs.writeFileSync(target,data,{flag:'wx',mode:0o600});
+    }
+    fs.writeFileSync(path.join(temp,'deny-network.cjs'),guard,{flag:'wx',mode:0o600});
+    // Whitelist environment; no inherited Stripe/DB credentials, NODE_OPTIONS or proxy.
+    const env = { PATH: path.dirname(process.execPath), HOME: temp, TMPDIR: temp, TZ: 'UTC', LANG:'C.UTF-8' };
+    const child = args => cp.spawnSync(process.execPath,args,{cwd:temp,env,stdio:'inherit',timeout:120000});
+    const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
+    if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
+    const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length};
+  } finally { fs.rmSync(temp,{recursive:true,force:true}); }
+}
+module.exports={run};
+if(require.main===module){
+  if(process.argv.length!==5) throw Error('Usage: node run-combined-review.cjs <exact manifest> <installed typescript/bin/tsc> <installed @types directory>');
+  const result=run(...process.argv.slice(2)); console.log(JSON.stringify(result));
+  if(result.status!=='AVAILABLE_MOCK_SUITES_PASSED')process.exitCode=1;
+}
