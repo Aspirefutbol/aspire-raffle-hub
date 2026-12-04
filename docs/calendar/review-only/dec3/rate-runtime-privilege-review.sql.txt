@@ -1,0 +1,153 @@
+-- REVIEW ONLY / DO NOT EXECUTE OR APPLY. Proposed rate-lane privilege patch.
+-- Existing candidate: f3b5bd4ec68ab706256572c31b9e9335fe42a44a
+-- Manifest blob: e4fdd18aa7a8ee8a6289255ade50836270533579
+-- Exact dependency: sql-review/donor-rate-review.sql
+-- SHA256 229de25351cbae31062e4355ca20192ec9b584ff166a15c430bbabb732803422
+-- Intended sequence: independently approve exact source + this privilege diff;
+-- verify isolated synthetic DB identity out of band; provision dedicated roles
+-- separately (no passwords or role provisioning here); apply dependency only
+-- after approval; validate this draft against that exact schema. The final
+-- ROLLBACK is intentional; this file does not authorize even a rehearsal.
+-- The dedicated rate LOGIN must call only admit_donor_rate_review. The
+-- NOLOGIN definer gets SELECT/INSERT/UPDATE on only the required columns.
+-- No direct rate-table access for the LOGIN, no DELETE, no schema ownership.
+-- Other donor/financial/expiry lanes are not addressed by this draft.
+BEGIN;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '15s';
+
+-- Refuse unexpected preexisting identity, ACL or policy state. Must be run
+-- by the independently authorized schema administrator, never the app.
+DO $preflight$
+DECLARE
+  l oid := to_regrole('calendar_test_rate_runtime')::oid;
+  o oid := to_regrole('calendar_test_rate_owner')::oid;
+  s oid := to_regnamespace('calendar_private')::oid;
+  t oid := to_regclass('calendar_private.donor_rate_review')::oid;
+  f oid := to_regprocedure('calendar_private.admit_donor_rate_review(text,text,text)')::oid;
+BEGIN
+  IF l IS NULL OR o IS NULL OR s IS NULL OR t IS NULL OR f IS NULL OR l=o THEN
+    RAISE EXCEPTION 'Rate review prerequisite missing';
+  END IF;
+  IF EXISTS(SELECT 1 FROM pg_roles r WHERE r.oid IN(l,o) AND
+      (r.rolcanlogin<>(r.oid=l) OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+       OR r.rolcreatedb OR r.rolreplication)) OR
+     EXISTS(SELECT 1 FROM pg_roles r WHERE r.oid<>l AND pg_has_role(l,r.oid,'MEMBER')) OR
+     EXISTS(SELECT 1 FROM pg_roles r WHERE r.oid<>o AND pg_has_role(o,r.oid,'MEMBER')) OR
+     EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.roleid IN(l,o)) THEN
+    RAISE EXCEPTION 'Unexpected rate identity attributes or membership';
+  END IF;
+  IF EXISTS(SELECT 1 FROM pg_database WHERE datdba IN(l,o)) OR
+     EXISTS(SELECT 1 FROM pg_namespace WHERE nspowner IN(l,o)) OR
+     EXISTS(SELECT 1 FROM pg_class WHERE relowner IN(l,o)) OR
+     EXISTS(SELECT 1 FROM pg_proc WHERE proowner IN(l,o)) THEN
+    RAISE EXCEPTION 'Rate identities must start without object ownership';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM pg_class WHERE oid=t AND relkind='r' AND relrowsecurity)
+     OR NOT EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=f AND NOT p.prosecdef
+          AND coalesce('search_path=""'=ANY(p.proconfig),false))
+     OR EXISTS(SELECT 1 FROM pg_policy WHERE polrelid=t) THEN
+    RAISE EXCEPTION 'Unexpected rate table/function/policy baseline';
+  END IF;
+  IF EXISTS(SELECT 1 FROM (VALUES(l),(o)) i(id)
+       CROSS JOIN (VALUES('SELECT'),('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE'),('REFERENCES'),('TRIGGER')) v(priv)
+       WHERE has_table_privilege(i.id,t,v.priv)) OR
+     EXISTS(SELECT 1 FROM (VALUES(l),(o)) i(id)
+       CROSS JOIN (VALUES('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) v(priv)
+       WHERE has_any_column_privilege(i.id,t,v.priv)) OR
+     EXISTS(SELECT 1 FROM (VALUES(l),(o)) i(id) WHERE has_schema_privilege(i.id,s,'CREATE')) THEN
+    RAISE EXCEPTION 'Unexpected preexisting rate ACL';
+  END IF;
+END
+$preflight$;
+
+-- Exact column access from the existing limiter function body:
+-- INSERT(rate_key,bucket) uses default hits=0; SELECT hits and WHERE columns;
+-- SELECT ... FOR UPDATE requires UPDATE on at least one column; UPDATE hits.
+GRANT USAGE ON SCHEMA calendar_private TO calendar_test_rate_owner, calendar_test_rate_runtime;
+GRANT SELECT (rate_key,bucket,hits), INSERT (rate_key,bucket), UPDATE (hits)
+  ON calendar_private.donor_rate_review TO calendar_test_rate_owner;
+
+-- Dedicated owner can see/lock rate counters only, not other calendar data.
+-- The function validates the key family, stage, bucket and limits; the table
+-- constraint also enforces key shape and hits <=300. These policies are
+-- role/table isolation, not a substitute for exact function body review.
+CREATE POLICY donor_rate_owner_select ON calendar_private.donor_rate_review
+  FOR SELECT TO calendar_test_rate_owner USING (true);
+CREATE POLICY donor_rate_owner_insert ON calendar_private.donor_rate_review
+  FOR INSERT TO calendar_test_rate_owner WITH CHECK (hits=0);
+CREATE POLICY donor_rate_owner_update ON calendar_private.donor_rate_review
+  FOR UPDATE TO calendar_test_rate_owner USING (true)
+  WITH CHECK (hits BETWEEN 1 AND 300);
+
+-- ALTER OWNER normally requires CREATE on the function's schema for the new
+-- owner. The grant is temporary inside this transaction; any failure aborts.
+-- Administrator must have the actual authority to perform owner transfer.
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_rate_owner;
+ALTER FUNCTION calendar_private.admit_donor_rate_review(text,text,text)
+  OWNER TO calendar_test_rate_owner;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_rate_owner;
+ALTER FUNCTION calendar_private.admit_donor_rate_review(text,text,text)
+  SECURITY DEFINER;
+ALTER FUNCTION calendar_private.admit_donor_rate_review(text,text,text)
+  SET search_path = '';
+REVOKE ALL ON FUNCTION calendar_private.admit_donor_rate_review(text,text,text)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION calendar_private.admit_donor_rate_review(text,text,text)
+  TO calendar_test_rate_runtime;
+
+-- Fail closed on effective privileges, not merely explicit ACL entries.
+DO $postflight$
+DECLARE
+  l oid := to_regrole('calendar_test_rate_runtime')::oid;
+  o oid := to_regrole('calendar_test_rate_owner')::oid;
+  s oid := to_regnamespace('calendar_private')::oid;
+  t oid := to_regclass('calendar_private.donor_rate_review')::oid;
+  f oid := to_regprocedure('calendar_private.admit_donor_rate_review(text,text,text)')::oid;
+BEGIN
+  IF NOT EXISTS(SELECT 1 FROM pg_proc p WHERE p.oid=f AND p.proowner=o
+       AND p.prosecdef AND coalesce('search_path=""'=ANY(p.proconfig),false))
+     OR NOT has_function_privilege(l,f,'EXECUTE')
+     OR EXISTS(SELECT 1 FROM pg_roles r WHERE r.rolname IN('anon','authenticated','service_role')
+                AND has_function_privilege(r.oid,f,'EXECUTE'))
+     OR EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+       WHERE p.oid=f AND a.grantee=0 AND a.privilege_type='EXECUTE') THEN
+    RAISE EXCEPTION 'Unsafe rate routine authority';
+  END IF;
+  IF EXISTS(SELECT 1 FROM (VALUES(l),(o)) i(id) WHERE
+         NOT has_schema_privilege(i.id,s,'USAGE') OR has_schema_privilege(i.id,s,'CREATE'))
+     OR EXISTS(SELECT 1 FROM pg_proc p WHERE p.pronamespace=s AND p.oid<>f
+          AND (has_function_privilege(l,p.oid,'EXECUTE') OR has_function_privilege(o,p.oid,'EXECUTE')))
+     OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         CROSS JOIN (VALUES('SELECT'),('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE'),('REFERENCES'),('TRIGGER')) v(priv)
+         WHERE c.relkind IN('r','p','v','m','f') AND
+         (n.oid=s OR (n.nspname='public' AND c.relname IN('campaigns','campaign_participants','players')))
+         AND (has_table_privilege(l,c.oid,v.priv) OR has_table_privilege(o,c.oid,v.priv)))
+     OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         CROSS JOIN (VALUES('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) v(priv)
+         WHERE c.relkind IN('r','p','v','m','f') AND
+         (n.oid=s OR (n.nspname='public' AND c.relname IN('campaigns','campaign_participants','players')))
+         AND (has_any_column_privilege(l,c.oid,v.priv) OR (c.oid<>t AND has_any_column_privilege(o,c.oid,v.priv))))
+     OR EXISTS(SELECT 1 FROM pg_class c WHERE c.relnamespace=s AND c.relkind='S'
+         AND (has_sequence_privilege(l,c.oid,'USAGE,SELECT,UPDATE') OR has_sequence_privilege(o,c.oid,'USAGE,SELECT,UPDATE'))) THEN
+    RAISE EXCEPTION 'Unexpected effective rate lane privileges';
+  END IF;
+  IF NOT has_column_privilege(o,t,'rate_key','SELECT') OR NOT has_column_privilege(o,t,'bucket','SELECT')
+     OR NOT has_column_privilege(o,t,'hits','SELECT') OR NOT has_column_privilege(o,t,'rate_key','INSERT')
+     OR NOT has_column_privilege(o,t,'bucket','INSERT') OR NOT has_column_privilege(o,t,'hits','UPDATE')
+     OR has_column_privilege(o,t,'hits','INSERT') OR has_column_privilege(o,t,'rate_key','UPDATE')
+     OR has_column_privilege(o,t,'bucket','UPDATE') OR has_any_column_privilege(o,t,'REFERENCES') THEN
+    RAISE EXCEPTION 'Rate definer column authority mismatch';
+  END IF;
+END
+$postflight$;
+ROLLBACK;
+
+-- Still required after independent exact-diff approval: validate pg version,
+-- full object ownership/ACL/default ACL graph (including public functions),
+-- actual dedicated LOGIN connection, negative direct SELECT/INSERT/UPDATE,
+-- forbidden routine calls and role switching, valid pre/cap admission,
+-- invalid arguments, parallel counters and minute-boundary bursts,
+-- restricted stale bucket cleanup/retention and platform abuse controls.
+-- No deployment, schema modification, or real database test is implied.
