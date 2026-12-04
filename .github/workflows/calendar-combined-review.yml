@@ -1,0 +1,81 @@
+name: Calendar combined review (offline mocks only)
+on:
+  push:
+    branches:
+      - review-only/south-calendar-dec3
+    paths:
+      - 'docs/calendar/review-only/dec3/**'
+      - '.github/workflows/calendar-combined-review.yml'
+      - 'package-lock.json'
+
+permissions:
+  contents: read
+concurrency:
+  group: calendar-combined-review
+  cancel-in-progress: true
+
+jobs:
+  exact-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install only the three lockfile-pinned compiler/type packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          printf '%s\n' "REVIEW_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          node - "$scratch" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const scratch = process.argv[2];
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const deps = {'typescript':'5.9.3','@types/node':'22.18.6','undici-types':'6.21.0'};
+          const root = {name:'calendar-offline-review',version:'1.0.0',devDependencies:deps};
+          const packages = {'':root};
+          for (const [name, version] of Object.entries(deps)) {
+            const key = 'node_modules/' + name;
+            const entry = lock.packages[key];
+            const tarball = name.split('/').at(-1);
+            if (!entry || entry.version !== version ||
+                entry.resolved !== 'https://registry.npmjs.org/' + name + '/-/' + tarball + '-' + version + '.tgz' ||
+                !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity) ||
+                entry.hasInstallScript || entry.link || entry.optionalDependencies ||
+                entry.peerDependencies || entry.bin && name !== 'typescript') throw Error('Unexpected compiler package');
+            const expected = name === '@types/node' ? {'undici-types':'~6.21.0'} : {};
+            if (JSON.stringify(entry.dependencies || {}) !== JSON.stringify(expected)) throw Error('Unexpected compiler dependencies');
+            packages[key] = entry;
+          }
+          fs.writeFileSync(path.join(scratch,'package.json'),JSON.stringify(root));
+          fs.writeFileSync(path.join(scratch,'package-lock.json'),JSON.stringify({name:root.name,version:root.version,lockfileVersion:3,requires:true,packages}));
+          NODE
+          cd "$scratch"
+          env -i PATH="$PATH" HOME="$scratch" npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
+      - name: Strict combined compile and regression suites in isolated network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="$GITHUB_WORKSPACE/docs/calendar/review-only/dec3"
+          cp "$source/run-combined-review.cjs.txt" "$REVIEW_SCRATCH/run-combined-review.cjs"
+          node_bin="$(command -v node)"
+          # Fail closed if OS network isolation is unavailable. No secrets, DB,
+          # Stripe, deployment, active route mounting or workflow artifacts.
+          sudo -n unshare --net --fork --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env -i PATH="$(dirname "$node_bin"):/usr/bin:/bin" HOME="$REVIEW_SCRATCH" TMPDIR="$REVIEW_SCRATCH" TZ=UTC \
+            "$node_bin" "$REVIEW_SCRATCH/run-combined-review.cjs" \
+            "$source/combined-source-candidate.json" \
+            "$REVIEW_SCRATCH/node_modules/typescript/bin/tsc" \
+            "$REVIEW_SCRATCH/node_modules/@types"
+      - name: Remove compiler scratch
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${REVIEW_SCRATCH:-}" && "$REVIEW_SCRATCH" == /tmp/tmp.* ]]; then
+            rm -rf -- "$REVIEW_SCRATCH"
+          fi
