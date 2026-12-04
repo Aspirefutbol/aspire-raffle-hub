@@ -1,0 +1,147 @@
+-- REVIEW ONLY / NOT A MIGRATION. Source baseline: 2785e0a681fab4ab8dce729b1a43d84b73786c5f
+-- Run only on the independently approved isolated synthetic TEST database,
+-- as an approved catalog auditor, after approved DDL is applied. No writes.
+-- Any returned row, missing result, SQL error, or unexpected database identity
+-- is a FAIL. Zero rows is necessary, NOT proof of actual RLS or provider safety.
+-- Proposed architecture: four distinct LOGIN roles, each restricted to its
+-- exact routines. Four dedicated NOLOGIN definer roles, not superuser,
+-- BYPASSRLS, database/schema/table owner or members of runtime roles.
+-- Source currently has SECURITY INVOKER on donor, rate and observed expiry;
+-- merely granting EXECUTE cannot work without underlying privileges. Do NOT
+-- solve that by granting direct access to the login roles. Review the switch
+-- to constrained definers with explicit owner-side grants and RLS policies
+-- before any DDL. Current source intentionally will not pass this future gate.
+--
+-- Source dependency graph (manual review of exact manifest):
+-- donor reserve: reads/locks campaigns, campaign_participants, players,
+-- checkout_links, campaign_config, checkout_attempts, reservations,
+-- reservation_days, checkout_intents; inserts reservations, days, events,
+-- attempts; updates stale reservations and days. Snapshot reads/locks the
+-- same campaign/player/link/attempt scope plus intent_sessions; write calls
+-- snapshot, inserts intents/sessions/events, updates reservations/days.
+-- SELECT ... FOR UPDATE/SHARE needs UPDATE privilege on at least one column;
+-- owner-side grants and applicable RLS must be designed for the lock path.
+-- rate: reads/locks/inserts/updates donor_rate_review only.
+-- observed expiry: reads/locks campaign/participant/reservation and checks
+-- intents, sessions, old receipts, days/events; updates reservation/days,
+-- inserts expiry event. Attached expiry also checks scoped payment bindings
+-- and delegates to legacy expiry. Financial commit reads/locks reservations,
+-- reads intents/session and scoped receipts/bindings, inserts scoped facts,
+-- invokes legacy paid transition. Legacy inner calls must remain unreachable
+-- to all external runtime identities. Owner-to-owner routine grants, trigger,
+-- sequence, RLS and immutable scope dependencies need exact review; this gate
+-- intentionally does not prescribe an unverified executable grants migration.
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog;
+WITH
+lanes(lane,login_name,owner_name) AS (VALUES
+ ('donor','calendar_test_donor_runtime','calendar_test_donor_owner'),
+ ('rate','calendar_test_rate_runtime','calendar_test_rate_owner'),
+ ('financial','calendar_test_financial_runtime','calendar_test_financial_owner'),
+ ('expiry','calendar_test_expiry_runtime','calendar_test_expiry_owner')
+),
+expected(lane,sig) AS (VALUES
+ ('donor','calendar_private.reserve_donor_review(text,text,integer[],integer,text,text)'),
+ ('donor','calendar_private.durable_checkout_snapshot(text,text)'),
+ ('donor','calendar_private.durable_checkout_write(text,text,text,jsonb,text,text)'),
+ ('rate','calendar_private.admit_donor_rate_review(text,text,text)'),
+ ('financial','calendar_private.commit_scoped_test_financial(jsonb)'),
+ ('expiry','calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text)'),
+ ('expiry','calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text)')
+),
+bound AS (
+ SELECT l.*,a.oid AS login_oid,b.oid AS owner_oid
+ FROM lanes l LEFT JOIN pg_roles a ON a.rolname=l.login_name
+ LEFT JOIN pg_roles b ON b.rolname=l.owner_name
+),
+all_identities AS (
+ SELECT login_name AS name,login_oid AS oid,true AS is_login FROM bound
+ UNION ALL SELECT owner_name,owner_oid,false FROM bound
+),
+routines AS (
+ SELECT p.*,n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname='calendar_private'
+),
+resolved AS (
+ SELECT e.*,to_regprocedure(e.sig)::oid AS fn_oid FROM expected e
+),
+protected_tables AS (
+ SELECT c.oid,c.relname,n.nspname,c.relowner,c.relrowsecurity,c.relkind
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE c.relkind IN ('r','p','v','m','f','S')
+ AND (n.nspname='calendar_private' OR
+ (n.nspname='public' AND c.relname IN ('campaigns','campaign_participants','players')))
+),
+api_roles AS (SELECT oid,rolname FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role')),
+violations AS (
+ SELECT 'missing identity' AS check_name,name AS detail FROM all_identities WHERE oid IS NULL
+ UNION ALL SELECT 'missing API role',v.name FROM (VALUES ('anon'),('authenticated'),('service_role')) v(name)
+ WHERE NOT EXISTS (SELECT 1 FROM api_roles a WHERE a.rolname=v.name)
+ UNION ALL SELECT 'missing private schema','calendar_private' WHERE to_regnamespace('calendar_private') IS NULL
+ UNION ALL SELECT 'missing expected routine',sig FROM resolved WHERE fn_oid IS NULL
+ UNION ALL SELECT 'unsafe role attributes',i.name FROM all_identities i JOIN pg_roles r ON r.oid=i.oid
+ WHERE r.rolcanlogin<>i.is_login OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
+ OR r.rolcreatedb OR r.rolreplication
+ UNION ALL SELECT 'unexpected role membership',i.name||' -> '||r.rolname
+ FROM all_identities i CROSS JOIN pg_roles r
+ WHERE i.oid IS NOT NULL AND r.oid<>i.oid AND pg_has_role(i.oid,r.oid,'MEMBER')
+ UNION ALL SELECT 'runtime or definer owns database',i.name
+ FROM all_identities i JOIN pg_database d ON d.datdba=i.oid WHERE d.datname=current_database()
+ UNION ALL SELECT 'runtime or definer owns schema',i.name||' -> '||n.nspname
+ FROM all_identities i JOIN pg_namespace n ON n.nspowner=i.oid
+ UNION ALL SELECT 'runtime or definer owns protected relation',i.name||' -> '||t.nspname||'.'||t.relname
+ FROM all_identities i JOIN protected_tables t ON t.relowner=i.oid
+ UNION ALL SELECT 'missing private schema usage',b.login_name FROM bound b
+ WHERE b.login_oid IS NOT NULL AND to_regnamespace('calendar_private') IS NOT NULL
+ AND NOT has_schema_privilege(b.login_oid,to_regnamespace('calendar_private'),'USAGE')
+ UNION ALL SELECT 'runtime can create in schema',b.login_name||' -> '||n.nspname
+ FROM bound b CROSS JOIN pg_namespace n WHERE b.login_oid IS NOT NULL
+ AND n.nspname IN ('public','calendar_private') AND has_schema_privilege(b.login_oid,n.oid,'CREATE')
+ UNION ALL SELECT 'missing routine execution',b.login_name||' -> '||e.sig
+ FROM resolved e JOIN bound b USING(lane) WHERE b.login_oid IS NOT NULL AND e.fn_oid IS NOT NULL
+ AND NOT has_function_privilege(b.login_oid,e.fn_oid,'EXECUTE')
+ UNION ALL SELECT 'unexpected runtime routine execution',b.login_name||' -> '||p.oid::regprocedure::text
+ FROM bound b CROSS JOIN routines p WHERE b.login_oid IS NOT NULL
+ AND has_function_privilege(b.login_oid,p.oid,'EXECUTE')
+ AND NOT EXISTS(SELECT 1 FROM resolved e WHERE e.lane=b.lane AND e.fn_oid=p.oid)
+ UNION ALL SELECT 'wrong definer or unsafe search path',e.sig FROM resolved e
+ JOIN bound b USING(lane) JOIN routines p ON p.oid=e.fn_oid
+ WHERE p.proowner IS DISTINCT FROM b.owner_oid OR NOT p.prosecdef
+ OR NOT coalesce('search_path=""'=ANY(p.proconfig),false)
+ UNION ALL SELECT 'unexpected API execution',a.rolname||' -> '||p.oid::regprocedure::text
+ FROM api_roles a CROSS JOIN routines p
+ WHERE (p.oid IN(SELECT fn_oid FROM resolved)
+ OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout'))
+ AND has_function_privilege(a.oid,p.oid,'EXECUTE')
+ UNION ALL SELECT 'PUBLIC routine execution',p.oid::regprocedure::text FROM routines p
+ CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl
+ WHERE (p.oid IN(SELECT fn_oid FROM resolved)
+ OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout'))
+ AND acl.grantee=0 AND acl.privilege_type='EXECUTE'
+ UNION ALL SELECT 'direct runtime relation privilege',b.login_name||' -> '||t.nspname||'.'||t.relname||' / '||v.priv
+ FROM bound b CROSS JOIN protected_tables t
+ CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE'),('REFERENCES'),('TRIGGER')) v(priv)
+ WHERE b.login_oid IS NOT NULL AND t.relkind<>'S'
+ AND has_table_privilege(b.login_oid,t.oid,v.priv)
+ UNION ALL SELECT 'direct runtime column privilege',b.login_name||' -> '||t.nspname||'.'||t.relname||' / '||v.priv
+ FROM bound b CROSS JOIN protected_tables t
+ CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) v(priv)
+ WHERE b.login_oid IS NOT NULL AND t.relkind<>'S'
+ AND has_any_column_privilege(b.login_oid,t.oid,v.priv)
+ UNION ALL SELECT 'direct runtime sequence privilege',b.login_name||' -> '||t.nspname||'.'||t.relname||' / '||v.priv
+ FROM bound b CROSS JOIN protected_tables t
+ CROSS JOIN (VALUES ('SELECT'),('UPDATE'),('USAGE')) v(priv)
+ WHERE b.login_oid IS NOT NULL AND t.relkind='S'
+ AND has_sequence_privilege(b.login_oid,t.oid,v.priv)
+ UNION ALL SELECT 'private table RLS disabled',t.nspname||'.'||t.relname
+ FROM protected_tables t WHERE t.nspname='calendar_private' AND t.relkind IN ('r','p') AND NOT t.relrowsecurity
+)
+SELECT check_name,detail FROM violations ORDER BY check_name,detail;
+ROLLBACK;
+-- Additional mandatory gates, not established by this catalog query:
+-- verify database/project identity out of band, exact function bodies and
+-- ownership of delegated routines, privileges outside the protected relations
+-- (including public SECURITY DEFINER functions, default ACLs and role grants),
+-- owner-side policy semantics and cross-player negative tests, lock races,
+-- rate concurrency/cleanup, failure of direct legacy calls under each login,
+-- actual provider account binding, real synthetic rollback and webhook tests.
