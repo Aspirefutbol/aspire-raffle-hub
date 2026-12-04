@@ -55,6 +55,14 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const ingressSource = fs.readFileSync(path.join(path.dirname(manifestPath), 'stripe-test-netlify-donor-adapter.ts.txt'));
     if (sha(ingressSource) !== '4902386dbde9857b418be13ef73bcdf707751710f59bde40e73b9f009e608e03' || entries.some(e=>e[0]===ingressName)) throw Error('Platform ingress source checksum or layout mismatch');
     entries.push([ingressName, ingressSource]);
+    const poolName = 'candidate/lib/calendar/stripe-test-donor-pool-mount.ts';
+    const poolSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-donor-pool-mount.ts.txt'));
+    if (sha(poolSource) !== '317cfa4d49c8e534d851a13999456b5b5d93e03309897c8c3ddedfa8503d3422' || entries.some(e=>e[0]===poolName)) throw Error('Pool mount source checksum or layout mismatch');
+    entries.push([poolName,poolSource]);
+    const poolTestName = 'donor-pool-mount.test.cjs';
+    const poolTest = fs.readFileSync(path.join(path.dirname(manifestPath),poolTestName+'.txt'));
+    if (sha(poolTest) !== '6662e1b1faba76e06afed304cdb1c1c1ff6ae7dc48f8f59b85657f884ed5b297' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
+    entries.push([poolTestName,poolTest]);
   }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
   const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
