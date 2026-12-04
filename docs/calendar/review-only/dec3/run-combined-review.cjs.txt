@@ -33,6 +33,15 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     if (b.toString('base64') !== v.base64 || sha(b) !== v.sha256) throw Error('Source checksum mismatch');
     return [name, b];
   });
+  // Required composed-financial test, pinned separately to preserve the exact
+  // reviewed 42-entry source manifest and avoid altering its extraction identity.
+  if (expected === EXPECTED) {
+    const name = 'financial-runtime.test.cjs';
+    const sidecar = fs.readFileSync(path.join(path.dirname(manifestPath), name + '.txt'));
+    if (sha(sidecar) !== 'a18477fdd5408fe0f43a5793a5044df818f6b6d5033ae0d36151d13073595031' ||
+        entries.some(e=>e[0]===name)) throw Error('Composed financial test checksum or layout mismatch');
+    entries.push([name, sidecar]);
+  }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
   const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
   if (!sources.length || !tests.length) throw Error('Missing runtime sources or tests');
