@@ -1,0 +1,108 @@
+'use strict';
+// Review-only: real Fetch donor runtime, synthetic PostgreSQL and Stripe ports.
+// No hosted route, real payment, database or ingress identity is exercised.
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {randomUUID}=require('node:crypto');
+const {createReviewDonorRuntime}=require('./compiled/stripe-test-donor-runtime.js');
+const {newCalendarCapability:token,calendarCapabilityDigest:digest}=require('./compiled/stripe-test-donor-boundary.js');
+const {calendarImpactQuote}=require('./compiled/pricing.js');
+const origin='https://synthetic.example',client='a'.repeat(64);
+function fixture({losePost=false,failAttach=false,wrongAccount=false}={}){
+ const players=Array.from({length:4},()=>token('link'));
+ const links=new Set(players.map(x=>digest('link',x))), reservations=new Map(),sessions=new Map(),log=[];
+ let posts=0, lost=false, revoked=new Set(), active=0;
+ const epoch=Math.floor(Date.now()/1000);
+ const pool={connect:async()=>{
+   let open=false,pending=null,key=null;
+   return {query:async(sql,args=[])=>{
+     log.push(sql);
+     if(sql.startsWith('BEGIN ')){assert(!open);open=true;active++;return{rows:[]};}
+     assert(open);
+     if(sql==='ROLLBACK'){open=false;active--;pending=null;return{rows:[]};}
+     if(sql==='COMMIT'){if(pending)reservations.set(key,pending);open=false;active--;return{rows:[]};}
+     const [link,attempt,action,raw,sid,scope]=args;
+     if(!links.has(link)||revoked.has(link))throw Error('denied');
+     if(key!==null)assert.equal(key,attempt);
+     key=attempt;
+     if(sql.includes('reserve_donor_review')){
+       const days=action,multiplier=raw,q=calendarImpactQuote(days,multiplier);
+       assert(!reservations.has(attempt));
+       pending={link,s:{binding:randomUUID(),epoch,heldUntil:epoch+900,reservation:{id:randomUUID(),status:'HELD',days,multiplier,baseCents:q.baseCents,additionalImpactCents:q.additionalImpactCents,totalCents:q.totalCents},intent:null,providerScope:null,observedSessionId:null,attachedSessionId:null}};
+       return{rows:[{value:{id:pending.s.reservation.id,status:'HELD',days,multiplier,base_cents:q.baseCents,additional_impact_cents:q.additionalImpactCents,total_cents:q.totalCents,expires_at:new Date((epoch+900)*1000).toISOString(),replayed:false}}]};
+     }
+     const stored=reservations.get(attempt);
+     if(!stored||stored.link!==link)throw Error('denied');
+     if(!pending)pending=structuredClone(stored);
+     const s=pending.s;
+     if(sql.includes('durable_checkout_write')){
+       const intent=JSON.parse(raw);
+       if(action==='intent'){assert.equal(s.intent,null);s.intent=intent;s.providerScope=scope;}
+       else{
+         assert.deepEqual(intent,s.intent);assert.equal(scope,s.providerScope);
+         if(action==='observe')s.observedSessionId=sid;
+         else if(action==='attach'){assert.equal(s.observedSessionId,sid);if(failAttach)throw Error('attach unavailable');s.attachedSessionId=sid;s.reservation.status='CHECKOUT_PENDING';}
+         else assert.fail('unexpected action');
+       }
+     }else assert.match(sql,/durable_checkout_snapshot/);
+     return{rows:[{value:structuredClone(s)}]};
+   },release:destroy=>{assert(!open||destroy);if(open){open=false;active--;} }};
+ }};
+ const rate={query:async(sql,args)=>{assert.match(sql,/admit_donor_rate_review/);assert.equal(args.length,3);log.push('rate:'+args[0]);return{rows:[{admitted:true}]};}};
+ function reply(id){const attempt=sessions.get(id);const s=reservations.get(attempt).s,i=s.intent;
+   return new Response(JSON.stringify({id,url:'https://checkout.stripe.com/c/pay/'+id,mode:'payment',livemode:false,amount_total:i.amountCents,currency:'usd',client_reference_id:i.reservationId,expires_at:i.expiresAtEpochSeconds,status:'open',payment_status:'unpaid',metadata:{reservation_id:i.reservationId}}));}
+ const provider=async(url,opts)=>{
+   assert.equal(active,0,'no provider requests while primary transaction open');
+   if(url.endsWith('/account'))return new Response(JSON.stringify({object:'account',id:wrongAccount?'acct_other':'acct_A'}));
+   if(url.endsWith('/prices/price_A'))return new Response(JSON.stringify({object:'price',id:'price_A',livemode:false}));
+   if(opts.method==='POST'){
+     posts++;const id=new URLSearchParams(opts.body).get('client_reference_id');
+     const found=[...reservations].find(([,r])=>r.s.reservation.id===id);assert(found);
+     const [attempt,r]=found;assert(r.s.intent,'intent committed before provider POST');
+     assert.equal(r.s.providerScope,'test:acct_A:price_A');assert.equal(opts.body,r.s.intent.body);assert.equal(opts.headers['Idempotency-Key'],r.s.intent.idempotencyKey);
+     const sid='cs_test_'+id.replaceAll('-','');sessions.set(sid,attempt);
+     if(losePost&&!lost){lost=true;throw Error('lost response after provider accepted');}
+     return reply(sid);
+   }
+   const id=url.split('/').at(-1),attempt=sessions.get(id);assert(attempt);
+   assert.equal(reservations.get(attempt).s.attachedSessionId,id,'attachment committed before GET');
+   return reply(id);
+ };
+ const handle=createReviewDonorRuntime(pool,rate,{secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_A',markerPriceId:'price_A'},request:provider});
+ const send=(action,body,identity=client)=>handle(new Request(origin+'/api/calendar/test/'+action,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body)}),identity);
+ async function reserve(link,attempt,days=[31],multiplier=5){return send('reserve',{link,attempt,selection:{days,multiplier,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'}});}
+ return{players,send,reserve,reservations,sessions,log,posts:()=>posts,revoke:link=>revoked.add(digest('link',link))};
+}
+test('four synthetic links and five multipliers traverse actual reserve and checkout HTTP runtime',async()=>{
+ const f=fixture(),days=Array.from({length:31},(_,i)=>i+1);
+ for(const link of f.players)for(let multiplier=1;multiplier<=5;multiplier++){
+   const attempt=token('attempt'),r=await f.reserve(link,attempt,days,multiplier);
+   assert.equal(r.status,200);assert.equal((await r.json()).totalCents,49600*multiplier);
+   const x=await f.send('checkout',{link,attempt});assert.equal(x.status,200);
+   const b=await x.json();assert.deepEqual(Object.keys(b).sort(),['expiresAtEpochSeconds','url']);
+   const s=f.reservations.get(digest('attempt',attempt)).s;
+   assert.equal(s.reservation.status,'CHECKOUT_PENDING');assert.equal(s.attachedSessionId,s.observedSessionId);
+   assert.equal(b.url,'https://checkout.stripe.com/c/pay/'+s.attachedSessionId);
+ }
+ assert.equal(f.sessions.size,20);assert.equal(f.posts(),20);
+});
+test('foreign or revoked capability cannot obtain checkout URL or create session',async()=>{
+ const f=fixture(),[link,other]=f.players,attempt=token('attempt');assert.equal((await f.reserve(link,attempt)).status,200);
+ assert.equal((await f.send('checkout',{link:other,attempt})).status,503);
+ f.revoke(link);assert.equal((await f.send('checkout',{link,attempt})).status,503);assert.equal(f.posts(),0);
+});
+test('lost provider response is recovered by exact attempt without exposing an uncommitted URL',async()=>{
+ const f=fixture({losePost:true}),link=f.players[0],attempt=token('attempt');assert.equal((await f.reserve(link,attempt)).status,200);
+ const first=await f.send('checkout',{link,attempt});assert.equal(first.status,503);assert.deepEqual(Object.keys(await first.json()),['error']);
+ const state=f.reservations.get(digest('attempt',attempt)).s;const intent=structuredClone(state.intent);
+ assert.equal(state.reservation.status,'HELD');assert.equal(f.sessions.size,1);
+ const next=await f.send('checkout',{link,attempt});assert.equal(next.status,200);assert.equal(f.sessions.size,1);assert.equal(f.posts(),2);
+ assert.deepEqual(f.reservations.get(digest('attempt',attempt)).s.intent,intent);
+});
+test('failed attachment and wrong provider account deny checkout URL',async()=>{
+ for(const options of [{failAttach:true},{wrongAccount:true}]){
+   const f=fixture(options),link=f.players[0],attempt=token('attempt');assert.equal((await f.reserve(link,attempt)).status,200);
+   const r=await f.send('checkout',{link,attempt});assert.equal(r.status,503);assert.deepEqual(Object.keys(await r.json()),['error']);
+   const s=f.reservations.get(digest('attempt',attempt)).s;assert.equal(s.reservation.status,'HELD');assert.equal(s.attachedSessionId,null);
+   assert.equal(f.posts(),options.wrongAccount?0:1);if(options.wrongAccount)assert.equal(s.intent,null);
+ }
+});
