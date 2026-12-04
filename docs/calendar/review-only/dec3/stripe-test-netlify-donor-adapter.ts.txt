@@ -1,0 +1,31 @@
+import {createHmac} from 'node:crypto';
+import {isIP} from 'node:net';
+
+// REVIEW ONLY: inert adapter, NOT a registered Netlify function or a Next route.
+// Only a platform-owned function entrypoint may supply the Context object.
+// Never reconstruct context from request headers, body, URL or cookies.
+export type PlatformContext = {readonly ip?: unknown; readonly site?: {readonly id?: unknown}};
+type DonorHandler=(request:Request,verifiedClientKey:string)=>Promise<Response>;
+function canonicalIp(value:unknown):string {
+ if(typeof value!=='string'||value.length>45||value.includes('%'))throw Error('Invalid ingress');
+ const version=isIP(value);
+ if(version===4)return value;
+ if(version!==6)throw Error('Invalid ingress');
+ const normalized=new URL('http://['+value+']/').hostname.slice(1,-1);
+ const mapped=/^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/.exec(normalized);
+ if(mapped){const a=parseInt(mapped[1],16),b=parseInt(mapped[2],16);return [a>>8,a&255,b>>8,b&255].join('.');}
+ return normalized;
+}
+const unavailable=()=>new Response(JSON.stringify({error:'TEST calendar unavailable; retry or reconcile.'}),{status:503,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});
+export function createReviewNetlifyDonorAdapter(handler:DonorHandler,expectedSiteId:string,rateHmacKey:Uint8Array){
+ if(!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(expectedSiteId)||!(rateHmacKey instanceof Uint8Array)||rateHmacKey.length!==32||rateHmacKey.every(b=>b===0))throw Error('TEST ingress configuration unavailable');
+ const key=Buffer.from(rateHmacKey);
+ return async (request:Request,context:PlatformContext|undefined):Promise<Response>=>{
+  try{
+   if(context?.site?.id!==expectedSiteId)return unavailable();
+   const ip=canonicalIp(context.ip);
+   const clientKey=createHmac('sha256',key).update('aspire-calendar:test:client:v1\0').update(expectedSiteId).update('\0').update(ip).digest('hex');
+   return await handler(request,clientKey);
+  }catch{return unavailable();}
+ };
+}
