@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const cp = require('node:child_process');
-const EXPECTED = '7201edd562cb9df8f3fa3594b7ba627e70f152730ee9b22afa6df4407ed4d2e7';
+const EXPECTED = '8dcadf392a3f7f85d9ea2f7f874d28e9b48e9406bfded622f67cdde3f1ed7dff';
 const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const guard = `
 'use strict';
@@ -21,7 +21,7 @@ for (const name of ['node:dns','node:dns/promises']) {
 }
 globalThis.fetch = deny;
 `;
-function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 39) {
+function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
   const raw = fs.readFileSync(manifestPath);
   if (sha(raw) !== expected) throw Error('Exact manifest digest mismatch');
   const m = JSON.parse(raw.toString('utf8'));
