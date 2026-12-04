@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {createReviewCalendarComposition,proposedFinancialPath}=require('./compiled/stripe-test-calendar-composition');
+const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFactory}=require('./compiled/stripe-test-calendar-composition');
 const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example',ctx={site:{id:site},ip:'192.0.2.1'};
 const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
 const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
@@ -49,4 +49,44 @@ test('construction failure closes previously allocated pools without forwarding 
  const f=fixture();let count=0;
  await assert.rejects(createReviewCalendarComposition(o=>{if(++count===4)throw Error('synthetic private detail');return f.factory(o);},endpoint,config,secret,site,key),{message:'TEST calendar composition unavailable.'});
  assert.equal(f.ended.length,3);
+});
+
+test('pg bridge pins startup options and destroys silently rolled-back transaction',async()=>{
+ const options=[],released=[],sent=[];
+ let ended=0;
+ class Pg {
+  constructor(o){options.push(o);}
+  on(){}
+  async end(){ended++;}
+  async connect(){return {async query(sql,args){sent.push([sql,args]);return {command:sql==='COMMIT'?'ROLLBACK':sql.startsWith('BEGIN')?'BEGIN':'SELECT',rows:[]};},release(destroy){released.push(destroy);}};}
+ }
+ const composition=await createReviewCalendarComposition(createReviewPgFactory(Pg),endpoint,config,secret,site,key);
+ assert.equal(options.length,4);
+ assert.ok(options.every(o=>o.allowExitOnIdle===false&&o.ssl.rejectUnauthorized===true&&o.options.includes('lock_timeout=3000')));
+ await composition.close();assert.equal(ended,4);
+ const pool=createReviewPgFactory(Pg)(options[0]),client=await pool.connect();
+ await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+ await assert.rejects(client.query('COMMIT'),{message:'TEST calendar composition unavailable.'});
+ await assert.rejects(client.query('ROLLBACK'));
+ client.release(false);client.release(false);
+ assert.deepEqual(sent.map(x=>x[0]),['BEGIN ISOLATION LEVEL READ COMMITTED','COMMIT']);
+ assert.deepEqual(released,[true]);
+ await pool.end();
+});
+test('pg bridge rejects multiple results and discards idle-error pools',async()=>{
+ const f=fixture();let errorListener,connects=0,releases=[];
+ class Pg {
+  constructor(){}
+  on(event,cb){assert.equal(event,'error');errorListener=cb;}
+  async end(){}
+  async connect(){connects++;return {async query(){return [{command:'SELECT',rows:[]}];},release(d){releases.push(d);}};}
+ }
+ const c=await build(f);await c.close();
+ const p=createReviewPgFactory(Pg)(f.options[0]);
+ const client=await p.connect();
+ await assert.rejects(client.query('select 1'),{message:'TEST calendar composition unavailable.'});
+ client.release();assert.deepEqual(releases,[true]);
+ errorListener(Error('synthetic private details'));
+ await assert.rejects(p.connect(),{message:'TEST calendar composition unavailable.'});
+ assert.equal(connects,1);await p.end();
 });

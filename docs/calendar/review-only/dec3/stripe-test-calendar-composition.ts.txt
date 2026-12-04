@@ -72,3 +72,50 @@ export async function createReviewCalendarComposition(factory:Factory,endpoint:E
   throw unavailable();
  }
 }
+
+/** REVIEW ONLY: bridge an explicitly supplied, future pinned node-postgres
+ * Pool constructor; no pg import, real driver installation or activation.
+ * PostgreSQL can answer COMMIT with ROLLBACK without throwing.
+ */
+type PgOptions=Parameters<DonorFactory>[0]&{allowExitOnIdle:false};
+type PgClient={query(sql:string,params?:unknown[]):Promise<unknown>;release(destroy?:boolean):void};
+type PgPool={connect():Promise<PgClient>;end():Promise<void>;on(event:'error',listener:(error:unknown)=>void):unknown};
+type PgConstructor=new(options:PgOptions)=>PgPool;
+export function createReviewPgFactory(Pool:PgConstructor):Factory {
+ return options=>{
+  const pool=new Pool({...options,allowExitOnIdle:false,
+   options:'-c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=10000'});
+  let poisoned=false;
+  pool.on('error',()=>{poisoned=true;});
+  return {
+   async connect(){
+    if(poisoned)throw unavailable();
+    let c:PgClient;
+    try{c=await pool.connect();}catch{throw unavailable();}
+    if(poisoned){c.release(true);throw unavailable();}
+    let broken=false,released=false;
+    return {
+     async query(sql,params){
+      if(broken||released||poisoned)throw unavailable();
+      const expected=sql==='BEGIN ISOLATION LEVEL READ COMMITTED'?'BEGIN':sql==='COMMIT'?'COMMIT':sql==='ROLLBACK'?'ROLLBACK':sql.startsWith('select ')?'SELECT':null;
+      if(!expected)throw unavailable();
+      try{
+       const result=await c.query(sql,params);
+       if(!result||typeof result!=='object'||Array.isArray(result))throw unavailable();
+       const r=result as {command?:unknown;rows?:unknown};
+       if(r.command!==expected||!Array.isArray(r.rows)||r.rows.some(x=>!x||typeof x!=='object'||Array.isArray(x))||
+          (expected!=='SELECT'&&r.rows.length!==0))throw unavailable();
+       return {rows:r.rows as Record<string,unknown>[]};
+      }catch{
+       // Missing/unexpected command tag or uncertain driver result:
+       // destroy the connection rather than report a false commit.
+       broken=true;throw unavailable();
+      }
+     },
+     release(destroy){if(!released){released=true;c.release(Boolean(destroy||broken||poisoned));}}
+    };
+   },
+   async end(){await pool.end();}
+  };
+ };
+}
