@@ -1,0 +1,77 @@
+import {createCheckoutPrimary,type PrimaryPool} from './checkout-primary-driver';
+import {createReviewFinancialRuntime} from './stripe-test-financial-runtime';
+import {reconcileAttachedExpiry,reconcileObservedHeldExpiry,type ScopedPendingCalendarTestCheckout} from './stripe-test-durable-reconcile';
+import type {AccountBoundStripeTestConfig} from './stripe-test-provider-scope';
+
+// REVIEW ONLY: no entrypoint, scheduler, credentials or grants. Existing
+// scoped settlement and expiry routines only; legacy routines are denied.
+type Row=Record<string,unknown>;
+type Client={query(sql:string,params?:unknown[]):Promise<{rows:Row[]}>;release(destroy?:boolean):void};
+type Options={host:string;port:5432;database:string;user:string;password:string;ssl:{rejectUnauthorized:true;ca:string};max:2;connectionTimeoutMillis:3000;idleTimeoutMillis:10000;statement_timeout:5000;lock_timeout:3000;idle_in_transaction_session_timeout:10000;options:string;application_name:string};
+type Pool={connect():Promise<Client>};
+type Factory=(options:Options)=>Pool;
+type Endpoint={host:string;database:string;ca:string;financialPassword:string;expiryPassword:string};
+const roles={financial:'calendar_test_financial_runtime',expiry:'calendar_test_expiry_runtime'} as const;
+type Lane=keyof typeof roles;
+const unavailable=()=>Error('TEST settlement database unavailable.');
+const roleQuery="select current_user::text as active_role, session_user::text as login_role, current_database() as db, pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as read_only, r.rolcanlogin, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication from pg_catalog.pg_roles r where r.rolname=current_user";
+const allow:Record<Lane,ReadonlyMap<string,number>>={
+ financial:new Map([['select calendar_private.commit_scoped_test_financial($1::jsonb) as value',1]]),
+ expiry:new Map([['select calendar_private.reconcile_attached_expiry($1,$2,$3,$4,$5) as value',5],['select calendar_private.reconcile_observed_held_expiry($1,$2,$3,$4,$5) as value',5]])
+};
+function options(e:Endpoint,lane:Lane,password:string):Options{
+ const user=roles[lane];
+ return {host:e.host,port:5432,database:e.database,user,password,ssl:{rejectUnauthorized:true,ca:e.ca},max:2,connectionTimeoutMillis:3000,idleTimeoutMillis:10000,statement_timeout:5000,lock_timeout:3000,idle_in_transaction_session_timeout:10000,options:'-c search_path=pg_catalog',application_name:'aspire-calendar-test-'+user};
+}
+function restricted(pool:Pool,lane:Lane,db:string):PrimaryPool{
+ return {async connect(){
+  let c:Client|undefined;
+  try{
+   c=await pool.connect();
+   const {rows}=await c.query(roleQuery),r=rows[0],role=roles[lane];
+   if(rows.length!==1||r.active_role!==role||r.login_role!==role||r.db!==db||r.standby!==false||r.read_only!=='off'||r.rolcanlogin!==true||['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','rolreplication'].some(k=>r[k]!==false))throw unavailable();
+  }catch{if(c)c.release(true);throw unavailable();}
+  const client=c;
+  let state:'idle'|'open'|'done'='idle',released=false,failed=false,busy=false,routineAttempted=false;
+  return {async query(sql,params){
+   const n=params?.length??0;
+   if(released||failed||busy)throw unavailable();
+   const begin=sql==='BEGIN ISOLATION LEVEL READ COMMITTED'&&state==='idle'&&n===0;
+   const end=(sql==='COMMIT'||sql==='ROLLBACK')&&state==='open'&&n===0;
+   const routine=state==='open'&&!routineAttempted&&allow[lane].get(sql)===n;
+   if(!begin&&!end&&!routine)throw unavailable();
+   if(routine)routineAttempted=true;
+   busy=true;
+   try{
+    const result=await client.query(sql,params);
+    if(begin)state='open';
+    if(end)state='done';
+    return {rows:result.rows.map(r=>({value:r.value}))};
+   }catch{
+    // Permit rollback after a failed routine; uncertain BEGIN/COMMIT/ROLLBACK
+    // destroys the connection instead of returning an ambiguous session.
+    if(begin||end)failed=true;
+    throw unavailable();
+   }finally{busy=false;}
+  },release(destroy){if(!released){released=true;client.release(Boolean(destroy||failed||busy||state==='open'));}}};
+ }};
+}
+export function createReviewSettlementPorts(factory:Factory,e:Endpoint){
+ if(!/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(e.host)||!e.host.includes('.')||!e.ca.includes('-----BEGIN CERTIFICATE-----')||! /^[a-zA-Z0-9_]{1,63}$/.test(e.database)||e.financialPassword.length<20||e.expiryPassword.length<20||e.financialPassword===e.expiryPassword)throw unavailable();
+ const financialPool=factory(options(e,'financial',e.financialPassword)),expiryPool=factory(options(e,'expiry',e.expiryPassword));
+ if(financialPool===expiryPool)throw unavailable();
+ return {financial:restricted(financialPool,'financial',e.database),expiry:restricted(expiryPool,'expiry',e.database)};
+}
+export function createReviewSettlementComposition(factory:Factory,e:Endpoint,input:AccountBoundStripeTestConfig,webhookSecret:string){
+ const accountId=input.providerScope?.accountId,markerPriceId=input.providerScope?.markerPriceId;
+ if(!accountId||!markerPriceId||!/^sk_test_[A-Za-z0-9_]+$/.test(input.secretKey)||!/^acct_[A-Za-z0-9]+$/.test(accountId)||!/^price_[A-Za-z0-9]+$/.test(markerPriceId)||!/^whsec_[A-Za-z0-9_]{8,}$/.test(webhookSecret)||'test:'.length+accountId.length+1+markerPriceId.length>256)throw unavailable();
+ const origin=new URL(input.siteOrigin);
+ if(origin.protocol!=='https:'||origin.origin!==input.siteOrigin)throw unavailable();
+ const config:AccountBoundStripeTestConfig=Object.freeze({secretKey:input.secretKey,siteOrigin:input.siteOrigin,request:input.request??fetch,providerScope:Object.freeze({accountId,markerPriceId})});
+ const ports=createReviewSettlementPorts(factory,e);
+ const db=createCheckoutPrimary(ports.expiry);
+ return {financial:createReviewFinancialRuntime(ports.financial,config,webhookSecret),
+  // Trusted internal selector only. Never attach either to a donor route.
+  reconcileObserved:(snapshot:Readonly<ScopedPendingCalendarTestCheckout>)=>reconcileObservedHeldExpiry(db,snapshot,config),
+  reconcileAttached:(snapshot:Readonly<ScopedPendingCalendarTestCheckout>)=>reconcileAttachedExpiry(db,snapshot,config)};
+}
