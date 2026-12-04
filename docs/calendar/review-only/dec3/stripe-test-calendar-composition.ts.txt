@@ -56,6 +56,8 @@ export async function createReviewCalendarComposition(factory:Factory,endpoint:E
    }catch{return reply(503);}
   };
   return {
+   // Internal worker capability, never mounted on dispatch.
+   createExpiryWorker:settlement.createExpiryWorker,
    handle(request:Request,context:PlatformContext|undefined):Promise<Response>{
     if(stopping)return Promise.resolve(reply(503));
     const p=dispatch(request,context);inflight.add(p);

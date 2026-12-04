@@ -47,7 +47,8 @@ expected(lane,sig) AS (VALUES
  ('rate','calendar_private.admit_donor_rate_review(text,text,text)'),
  ('financial','calendar_private.commit_scoped_test_financial(jsonb)'),
  ('expiry','calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text)'),
- ('expiry','calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text)')
+ ('expiry','calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text)'),
+ ('expiry','calendar_private.select_scoped_test_expiry_page(uuid,uuid[],text,uuid)')
 ),
 bound AS (
  SELECT l.*,a.oid AS login_oid,b.oid AS owner_oid

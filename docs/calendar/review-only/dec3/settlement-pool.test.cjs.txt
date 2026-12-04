@@ -71,3 +71,38 @@ test('restricted port allows explicit rollback after denied commit without forwa
   }
  }
 });
+
+const {createReviewExpiryWorker}=require('./compiled/stripe-test-settlement-pool');
+const id=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
+const pilot={campaignId:id(90),participantIds:[id(91),id(92),id(93),id(94)]};
+const scope='test:acct_synthetic:price_synthetic';
+const item=(n,lane='observed')=>({reservationId:id(n),campaignId:pilot.campaignId,participantId:pilot.participantIds[0],checkoutSessionId:'cs_test_synthetic'+n,totalCents:100,expiresAtEpochSeconds:1000,providerScope:scope,lane});
+test('trusted expiry scan advances past quarantine and wraps',async()=>{
+ const calls=[],actions=[],pages=[[item(1),item(2,'attached'),item(3),item(4)],[item(5)],[]];
+ const db={async transaction(fn){return fn({async query(sql,args){calls.push([sql,args]);return {rows:[{value:pages.shift()}]};}});}};
+ const w=createReviewExpiryWorker(db,pilot,scope,async v=>{actions.push(['observed',v.reservationId]);if(v.reservationId===id(1))throw Error('quarantine');},async v=>actions.push(['attached',v.reservationId]));
+ assert.deepEqual(await w.runPage(),{selected:4,reconciled:3,quarantined:1,wrapped:false});
+ assert.deepEqual(await w.runPage(),{selected:1,reconciled:1,quarantined:0,wrapped:true});
+ assert.deepEqual(await w.runPage(),{selected:0,reconciled:0,quarantined:0,wrapped:true});
+ assert.deepEqual(calls.map(c=>c[1]),[[pilot.campaignId,pilot.participantIds,scope,null],[pilot.campaignId,pilot.participantIds,scope,id(4)],[pilot.campaignId,pilot.participantIds,scope,null]]);
+ assert.deepEqual(actions,[['observed',id(1)],['attached',id(2)],['observed',id(3)],['observed',id(4)],['observed',id(5)]]);
+});
+test('malformed or cross-scope page rejected before any reconciliation',async()=>{
+ for(const bad of [{...item(2),campaignId:id(99)},{...item(2),participantId:id(99)},{...item(2),providerScope:'test:acct_other:price_synthetic'},{...item(2),checkoutSessionId:'cs_live_bad'},{...item(2),totalCents:'100'},{...item(2),lane:'PAID'},item(1)]){
+  let calls=0;const db={async transaction(fn){return fn({async query(){return {rows:[{value:[item(1),bad]}]};}});}};
+  const w=createReviewExpiryWorker(db,pilot,scope,async()=>{calls++;},async()=>{calls++;});
+  await assert.rejects(w.runPage());assert.equal(calls,0);
+ }
+});
+test('selector confined to expiry pool; overlapping scans denied',async()=>{
+ const query='select calendar_private.select_scoped_test_expiry_page($1::uuid,$2::uuid[],$3,$4::uuid) as value';
+ const args=[pilot.campaignId,pilot.participantIds,scope,null],f=fixture();
+ await assert.rejects(createCheckoutPrimary(f.ports.financial).transaction(tx=>tx.query(query,args)));
+ assert.ok(!f.calls.some(c=>c[1]===query));
+ await createCheckoutPrimary(f.ports.expiry).transaction(tx=>tx.query(query,args));
+ assert.equal(f.calls.filter(c=>c[1]===query).length,1);
+ let release;const blocked=new Promise(r=>{release=r;});
+ const w=createReviewExpiryWorker({async transaction(fn){await blocked;return fn({async query(){return {rows:[{value:[]}]};}});}},pilot,scope,async()=>{},async()=>{});
+ const first=w.runPage();await assert.rejects(w.runPage());release();await first;
+ assert.throws(()=>createReviewExpiryWorker({}, {...pilot,participantIds:[id(91),id(91),id(92),id(93)]},scope,()=>{},()=>{}));
+});
