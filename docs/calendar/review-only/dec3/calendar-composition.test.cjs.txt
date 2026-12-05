@@ -8,7 +8,7 @@ const caSha256=require('node:crypto').createHash('sha256').update(endpoint.ca,'u
 const key=Buffer.alloc(32,17),secret='whsec_synthetic',rate='select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted';
 function fixture(){
  const options=[],queries=[],ended=[];
- const factory=o=>{options.push(o);return {async connect(){return {async query(q,args){queries.push([o.user,q,args]);if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false}]};if(q===rate)return {rows:[{admitted:true}]};assert.fail('unexpected SQL');},release(){}};},async end(){ended.push(o.user);}};};
+ const factory=o=>{options.push(o);return {async connect(){return {async query(q,args){queries.push([o.user,q,args]);if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true}]};if(q===rate)return {rows:[{admitted:true}]};assert.fail('unexpected SQL');},release(){}};},async end(){ended.push(o.user);}};};
  return {factory,options,queries,ended};
 }
 const build=(f,e=endpoint)=>createReviewCalendarComposition(f.factory,e,config,secret,site,key);
@@ -208,7 +208,7 @@ test('pinned scheduler cannot substitute another campaign or mutate the reviewed
    const o=this.o;
    assert.equal(o.user,'calendar_test_expiry_runtime');
    return {async query(q,args){
-    if(q.startsWith('select current_user'))return {command:'SELECT',rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false}]};
+    if(q.startsWith('select current_user'))return {command:'SELECT',rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true}]};
     if(q==='BEGIN ISOLATION LEVEL READ COMMITTED')return {command:'BEGIN',rows:[]};
     if(q==='COMMIT')return {command:'COMMIT',rows:[]};
     if(q.startsWith('select calendar_private.select_scoped_test_expiry_page')){calls.push(args);return {command:'SELECT',rows:[{value:[]}]};}

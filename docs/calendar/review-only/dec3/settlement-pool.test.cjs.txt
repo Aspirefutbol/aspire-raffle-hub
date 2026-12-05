@@ -6,7 +6,7 @@ const endpoint={host:'db.synthetic.invalid',database:'calendar_test',ca:'-----BE
 const fsql='select calendar_private.commit_scoped_test_financial($1::jsonb) as value',esql='select calendar_private.reconcile_attached_expiry($1,$2,$3,$4,$5) as value';
 function fixture(change={},fail=''){
  const calls=[],options=[];
- const factory=o=>{options.push(o);return {async connect(){return {async query(sql,params){calls.push([o.user,sql,params]);if(sql.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,...change}]};if(sql===fail)throw Error('synthetic failure');return {rows:sql.startsWith('select calendar_private.')?[{value:'receipt'}]:[]};},release(d){calls.push([o.user,'release',d]);}};}};};
+ const factory=o=>{options.push(o);return {async connect(){return {async query(sql,params){calls.push([o.user,sql,params]);if(sql.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true,...change}]};if(sql===fail)throw Error('synthetic failure');return {rows:sql.startsWith('select calendar_private.')?[{value:'receipt'}]:[]};},release(d){calls.push([o.user,'release',d]);}};}};};
  return {calls,options,ports:createReviewSettlementPorts(factory,endpoint)};
 }
 test('settlement roles use independent TLS pools and exact scoped transactions',async()=>{
@@ -14,11 +14,11 @@ test('settlement roles use independent TLS pools and exact scoped transactions',
  for(const [lane,sql,args] of [['financial',fsql,['{}']],['expiry',esql,['synthetic','session',100,1000,'scope']]]){
   const r=await createCheckoutPrimary(f.ports[lane]).transaction(tx=>tx.query(sql,args));assert.deepEqual(r.rows,[{value:'receipt'}]);
  }
- assert.equal(f.calls.filter(c=>c[1]==='COMMIT').length,2);
+ assert.equal(f.calls.filter(c=>c[1]==='COMMIT').length,2);const identity=f.calls.filter(c=>c[1].startsWith('select current_user'));assert.equal(identity.length,2);assert.ok(identity.every(c=>c[1].includes('pg_catalog.pg_auth_members')&&c[1].includes('pg_catalog.pg_database')));
 });
 test('wrong login, standby or elevated role fails before transaction',async()=>{
- for(const change of [{active_role:'other'},{login_role:'other'},{standby:true},{read_only:'on'},{rolbypassrls:true},{rolcanlogin:false},{db:'other'}]){
-  const f=fixture(change);await assert.rejects(f.ports.financial.connect());assert.equal(f.calls.length,2);assert.deepEqual(f.calls[1].slice(1),['release',true]);
+ for(const change of [{active_role:'other'},{login_role:'other'},{standby:true},{read_only:'on'},{rolbypassrls:true},{rolcanlogin:false},{db:'other'},{no_memberships:false},{no_memberships:undefined},{not_database_owner:false},{not_database_owner:undefined}]){
+  for(const lane of ['financial','expiry']){const f=fixture(change);await assert.rejects(f.ports[lane].connect());assert.equal(f.calls.length,2);assert.deepEqual(f.calls[1].slice(1),['release',true]);}
  }
 });
 test('cross-lane, legacy and direct relation calls fail before forwarding SQL',async()=>{

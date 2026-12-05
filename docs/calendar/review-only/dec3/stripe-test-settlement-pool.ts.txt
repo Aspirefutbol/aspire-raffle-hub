@@ -15,7 +15,7 @@ type Endpoint={host:string;database:string;ca:string;financialPassword:string;ex
 const roles={financial:'calendar_test_financial_runtime',expiry:'calendar_test_expiry_runtime'} as const;
 type Lane=keyof typeof roles;
 const unavailable=()=>Error('TEST settlement database unavailable.');
-const roleQuery="select current_user::text as active_role, session_user::text as login_role, current_database() as db, pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as read_only, r.rolcanlogin, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication from pg_catalog.pg_roles r where r.rolname=current_user";
+const roleQuery="select current_user::text as active_role, session_user::text as login_role, current_database() as db, pg_catalog.pg_is_in_recovery() as standby, pg_catalog.current_setting('transaction_read_only') as read_only, r.rolcanlogin, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication, not exists (select 1 from pg_catalog.pg_auth_members m where m.member=r.oid) as no_memberships, not exists (select 1 from pg_catalog.pg_database d where d.datname=pg_catalog.current_database() and d.datdba=r.oid) as not_database_owner from pg_catalog.pg_roles r where r.rolname=current_user";
 const expirySelectorSql='select calendar_private.select_scoped_test_expiry_page($1::uuid,$2::uuid[],$3,$4::uuid) as value';
 const allow:Record<Lane,ReadonlyMap<string,number>>={
  financial:new Map([['select calendar_private.commit_scoped_test_financial($1::jsonb) as value',1]]),
@@ -31,7 +31,7 @@ function restricted(pool:Pool,lane:Lane,db:string):PrimaryPool{
   try{
    c=await pool.connect();
    const {rows}=await c.query(roleQuery),r=rows[0],role=roles[lane];
-   if(rows.length!==1||r.active_role!==role||r.login_role!==role||r.db!==db||r.standby!==false||r.read_only!=='off'||r.rolcanlogin!==true||['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','rolreplication'].some(k=>r[k]!==false))throw unavailable();
+   if(rows.length!==1||r.active_role!==role||r.login_role!==role||r.db!==db||r.standby!==false||r.read_only!=='off'||r.rolcanlogin!==true||r.no_memberships!==true||r.not_database_owner!==true||['rolsuper','rolbypassrls','rolcreaterole','rolcreatedb','rolreplication'].some(k=>r[k]!==false))throw unavailable();
   }catch{if(c)c.release(true);throw unavailable();}
   const client=c;
   let state:'idle'|'open'|'done'='idle',released=false,failed=false,busy=false,routineAttempted=false,routineSucceeded=false;

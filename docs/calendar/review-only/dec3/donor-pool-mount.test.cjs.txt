@@ -5,7 +5,7 @@ const e={host:'db.synthetic.example',database:'synthetic',ca:'-----BEGIN CERTIFI
 const sql='select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted';
 function factoryFixture(override={},failRate=false){
  const options=[],log=[];
- const factory=o=>{options.push(o);return {connect:async()=>({query:async(q,args)=>{log.push([o.user,q,args]);if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:e.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,...override}]};if(q===sql){if(failRate)throw Error('synthetic failure');return {rows:[{admitted:true}]};}return {rows:[{value:'ok'}]};},release:d=>log.push([o.user,'release',d])})};};
+ const factory=o=>{options.push(o);return {connect:async()=>({query:async(q,args)=>{log.push([o.user,q,args]);if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:e.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true,...override}]};if(q===sql){if(failRate)throw Error('synthetic failure');return {rows:[{admitted:true}]};}return {rows:[{value:'ok'}]};},release:d=>log.push([o.user,'release',d])})};};
  return {factory,options,log};
 }
 test('explicit separate least privilege pool options, identity checks, and dedicated rate statement',async()=>{
@@ -17,10 +17,10 @@ test('explicit separate least privilege pool options, identity checks, and dedic
  assert.deepEqual(await c.query('select calendar_private.durable_checkout_snapshot($1,$2) as value',['a','b']),{rows:[{value:'ok'}]});
  await c.query('COMMIT');c.release(false);
  assert.deepEqual(await p.rate.query(sql,['pre','a','b']),{rows:[{admitted:true}]});await assert.rejects(p.rate.query('select synthetic',[]));
- assert.equal(f.log.filter(x=>x[1]===sql).length,1);assert.equal(f.log.filter(x=>x[1].startsWith('select current_user')).length,2);
+ assert.equal(f.log.filter(x=>x[1]===sql).length,1);const identity=f.log.filter(x=>x[1].startsWith('select current_user'));assert.equal(identity.length,2);assert.ok(identity.every(x=>x[1].includes('pg_catalog.pg_auth_members')&&x[1].includes('pg_catalog.pg_database')));
 });
 test('reject wrong role, standby, database, read-only and elevated identity before application SQL',async()=>{
- for(const override of [{active_role:'postgres'},{login_role:'postgres'},{db:'other'},{standby:true},{read_only:'on'},{rolcanlogin:false},{rolsuper:true},{rolbypassrls:true},{rolcreaterole:true},{rolcreatedb:true},{rolreplication:true}]){
+ for(const override of [{active_role:'postgres'},{login_role:'postgres'},{db:'other'},{standby:true},{read_only:'on'},{rolcanlogin:false},{rolsuper:true},{rolbypassrls:true},{rolcreaterole:true},{rolcreatedb:true},{rolreplication:true},{no_memberships:false},{no_memberships:undefined},{not_database_owner:false},{not_database_owner:undefined}]){
   const f=factoryFixture(override),p=createReviewDonorPoolPorts(f.factory,e);
   await assert.rejects(p.primary.connect());await assert.rejects(p.rate.query(sql,['pre','a','b']));
   assert.equal(f.log.filter(x=>x[1]===sql).length,0);assert.equal(f.log.filter(x=>x[1]==='release'&&x[2]===true).length,2);
@@ -63,7 +63,7 @@ test('failed donor query cannot commit and ambiguous commit destroys client',asy
  for(const failed of [read,'COMMIT']){
   const log=[],factory=o=>({connect:async()=>({query:async q=>{
    log.push(q);if(q===failed)throw Error('mock failure');
-   if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:e.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false}]};
+   if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:e.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true}]};
    return {rows:[{value:'ok'}]};},release:d=>log.push(d)})});
   const c=await createReviewDonorPoolPorts(factory,e).primary.connect();await c.query(begin);
   if(failed===read){await assert.rejects(c.query(read,['a','b']));await assert.rejects(c.query('COMMIT'));await c.query('ROLLBACK');c.release();assert.equal(log.at(-1),false);assert(!log.includes('COMMIT'));}
