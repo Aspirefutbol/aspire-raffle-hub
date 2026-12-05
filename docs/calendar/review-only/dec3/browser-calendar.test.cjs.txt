@@ -55,3 +55,36 @@ test('overlapping user actions cannot send a second request',async()=>{
  let finish,calls=0;const c=createReviewBrowserCalendar({link,attempt},async()=>{calls++;return new Promise(r=>{finish=r;});});
  const first=c.inventory();await assert.rejects(c.reserve(selection));await assert.rejects(c.checkout());assert.equal(calls,1);finish(reply(inventory()));await first;
 });
+
+test('same share reopening never rotates an unresolved attempt; switching scope is explicit',()=>{
+ const tab=store(),other=newCalendarCapability('link'),next=newCalendarCapability('attempt'),calls=[];
+ let generated=0;
+ const open=href=>openReviewCalendar(href,origin,tab,p=>calls.push(p),()=>++generated===1?attempt:next);
+ assert.equal(open(origin+route+'#'+link).attempt,attempt);
+ assert.equal(open(origin+route+'#'+link).attempt,attempt);
+ assert.equal(generated,1);
+ assert.throws(()=>open(origin+route+'#'+other));
+ assert.equal(open(origin+route).link,link);
+ assert.equal(generated,1);
+ // Explicit local clear only after external terminal reconciliation.
+ clearReviewCalendar(tab);
+ assert.deepEqual(open(origin+route+'#'+other),{link:other,attempt:next,returning:false});
+ assert.equal(generated,2);
+ assert.deepEqual(calls,[route,route,route]);
+});
+test('storage failure or malformed existing scope never consumes a fresh share fragment',()=>{
+ const tab=store(),href=origin+route+'#'+link;
+ let replaced=0;
+ const replace=()=>replaced++;
+ assert.throws(()=>openReviewCalendar(href,origin,{...tab,setItem:()=>{throw Error('storage blocked');}},replace,()=>attempt));
+ assert.throws(()=>openReviewCalendar(href,origin,{...tab,setItem:()=>{}},replace,()=>attempt));
+ tab.setItem('aspire-south-test-return-v1','malformed');
+ assert.throws(()=>openReviewCalendar(href,origin,tab,replace,()=>attempt));
+ assert.equal(replaced,0);
+});
+test('failed fragment rewrite preserves same attempt for recovery',()=>{
+ const tab=store(),href=origin+route+'#'+link;
+ assert.throws(()=>openReviewCalendar(href,origin,tab,()=>{throw Error('history blocked');},()=>attempt));
+ const restored=openReviewCalendar(href,origin,tab,()=>{},()=>assert.fail('must not rotate'));
+ assert.equal(restored.attempt,attempt);
+});

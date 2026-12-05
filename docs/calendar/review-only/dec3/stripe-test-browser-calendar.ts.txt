@@ -29,23 +29,43 @@ export function openReviewCalendar(href:string,origin:string,store:TabStore,repl
   if(u.search)throw bad();
   const link=u.hash.slice(1);
   if(!valid('link',link))throw bad();
+  // Do not silently abandon an ambiguous checkout or rotate its idempotency
+  // key on share-link reopen. Switching links requires explicit scope clearing
+  // after the user has reconciled any unresolved payment.
+  const prior=readReviewCaps(store);
+  if(prior){
+   if(prior.link!==link)throw bad();
+   replace(route);
+   return {...prior,returning:false as const};
+  }
   const attempt=makeAttempt();
   if(!valid('attempt',attempt))throw bad();
-  store.removeItem(storageKey);
-  replace(route);
+  // Persist and verify first; losing storage must not consume the only share
+  // link. If history rewriting fails, reopening still uses the same attempt.
   store.setItem(storageKey,JSON.stringify({link,attempt}));
+  const saved=readReviewCaps(store);
+  if(!saved||saved.link!==link||saved.attempt!==attempt)throw bad();
+  replace(route);
   return {link,attempt,returning:false as const};
  }
  // Same-tab reload/Stripe return can recover capabilities. Query hints are
  // never payment evidence; a newly opened tab without saved scope fails closed.
  if(u.search!==''&&u.search!=='?checkout=verifying'&&u.search!=='?checkout=cancelled')throw bad();
+ const caps=readReviewCaps(store);
+ if(!caps)throw bad();
+ if(u.search)replace(route);
+ return {...caps,returning:u.search!==''};
+}
+function readReviewCaps(store:TabStore):Caps|null{
  const raw=store.getItem(storageKey);
- if(!raw)throw bad();
+ if(raw===null)return null;
  let caps:unknown;try{caps=JSON.parse(raw);}catch{throw bad();}
  if(!exact(caps,['link','attempt'])||!valid('link',caps.link)||!valid('attempt',caps.attempt))throw bad();
- if(u.search)replace(route);
- return {link:caps.link,attempt:caps.attempt,returning:u.search!==''};
+ return {link:caps.link,attempt:caps.attempt};
 }
+// Local clearing is NOT cancellation or release. UI must not offer automatic
+// restart after ambiguous reserve/checkout, elapsed client timer or return hint.
+// Server terminal state/reconciliation controls when a new attempt is safe.
 export function clearReviewCalendar(store:TabStore){store.removeItem(storageKey);}
 export function parseReviewBrowserInventory(v:unknown){
  if(!exact(v,['mode','fixedMultiplier','days','sponsoredDayCount','grossPaidBaseCents','grossPaidAdditionalImpactCents','grossPaidTotalCents','accounting'])||!(v.mode==='fixed'?mult(v.fixedMultiplier):v.mode==='supporter_choice'&&v.fixedMultiplier===null)||v.accounting!=='gross-history-not-net'||!Array.isArray(v.days)||v.days.length!==31)throw bad();
