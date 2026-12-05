@@ -579,7 +579,9 @@ begin
   raise exception 'Reconciliation unavailable' using errcode='23514'; end if;
  select session_id into observed from calendar_private.checkout_intent_sessions where reservation_id=r.id;
  if observed is distinct from p_session or r.checkout_session_id is not null
-  or r.status not in ('HELD','EXPIRED') or exists(select 1 from calendar_private.stripe_test_payment_receipts where reservation_id=r.id or checkout_session_id=p_session) then
+  or r.status not in ('HELD','EXPIRED')
+  or exists(select 1 from calendar_private.scoped_test_payment_bindings where reservation_id=r.id or session_id=p_session)
+  or exists(select 1 from calendar_private.stripe_test_payment_receipts where reservation_id=r.id or checkout_session_id=p_session) then
   raise exception 'Reconciliation unavailable' using errcode='23514'; end if;
  expected_count:=cardinality(r.days);
  select count(*) into day_count from calendar_private.reservation_days where reservation_id=r.id;
@@ -675,11 +677,15 @@ begin
        and pin.campaign_id=r.campaign_id and r.participant_id=any(pin.participant_ids)
        and pin.provider_scope=p_scope)
    and i.provider_scope=p_scope and i.amount_cents=r.total_cents
-   and i.expiry_epoch=extract(epoch from r.expires_at)
+   -- A HELD reservation retains its original short hold; the durable Stripe
+   -- intent has a separate, later expiry. Require both deadlines to elapse.
+   -- Only an attached CHECKOUT_PENDING row must have equal deadlines.
+   and i.expiry_epoch<=floor(extract(epoch from clock_timestamp()))
    and r.expires_at<=clock_timestamp()
    and (p_after is null or r.id>p_after)
    and ((r.status='HELD' and r.checkout_session_id is null)
-    or (r.status='CHECKOUT_PENDING' and r.checkout_session_id=s.session_id))
+    or (r.status='CHECKOUT_PENDING' and r.checkout_session_id=s.session_id
+        and i.expiry_epoch=extract(epoch from r.expires_at)))
    and not exists(select 1 from calendar_private.scoped_test_payment_bindings b
     where b.reservation_id=r.id or b.session_id=s.session_id)
    and not exists(select 1 from calendar_private.stripe_test_payment_receipts t
@@ -694,6 +700,11 @@ end; $$;
 -- known reversal outside pin, unknown reversal in pin (quarantine only),
 -- selector with wrong four-person set, mismatched organization on selector rows,
 -- direct expiry outside pin. Repeat effective pin ACL gate after final definer conversion.
+-- Observed HELD (15-minute hold, 45-minute Stripe intent): absent before
+-- either deadline, selected after both even when deadlines differ; attached
+-- rows require equal deadlines. Assert both selector and locked reconciliation
+-- reject scoped payment bindings, including reversal-first completion without
+-- legacy paid receipt. No inventory release on binding/expiry mismatch.
 -- Include real role negative tests: no direct guard or pin access, no seed,
 -- UPDATE/DELETE/TRUNCATE of pin by any runtime or definer; assert state remains
 -- unchanged on each rejected request. Verify exact synthetic row identity
