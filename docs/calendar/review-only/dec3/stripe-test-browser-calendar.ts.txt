@@ -61,9 +61,12 @@ function readReviewRecord(store:TabStore):(Caps&{started:boolean})|null{
  if(raw===null)return null;
  let caps:unknown;try{caps=JSON.parse(raw);}catch{throw bad();}
  // Legacy records cannot prove no prior reserve; conservatively reconcile.
- const legacy=exact(caps,['link','attempt']);
- if(!(legacy||exact(caps,['link','attempt','started']))||!valid('link',caps.link)||!valid('attempt',caps.attempt)||(!legacy&&typeof caps.started!=='boolean'))throw bad();
- return {link:caps.link,attempt:caps.attempt,started:legacy||caps.started===true};
+ if(exact(caps,['link','attempt'])){
+  if(!valid('link',caps.link)||!valid('attempt',caps.attempt))throw bad();
+  return {link:caps.link,attempt:caps.attempt,started:true};
+ }
+ if(!exact(caps,['link','attempt','started'])||!valid('link',caps.link)||!valid('attempt',caps.attempt)||typeof caps.started!=='boolean')throw bad();
+ return {link:caps.link,attempt:caps.attempt,started:caps.started};
 }
 function readReviewCaps(store:TabStore):Caps|null{
  const record=readReviewRecord(store);

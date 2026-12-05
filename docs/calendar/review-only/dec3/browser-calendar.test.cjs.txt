@@ -114,3 +114,12 @@ test('blocked or silently discarded marker write fails before a caller may reser
  assert.throws(()=>markReviewCalendarAttemptStarted({...tab,setItem:()=>{throw Error('blocked');}},caps));
  assert.equal(reviewCalendarAttemptStarted(tab,caps),false);
 });
+
+test('persisted scope parser rejects nonboolean markers, malformed capabilities and extra properties',()=>{
+ const tab=store(),key='aspire-south-test-return-v1';
+ for(const invalid of [null,[],{link,attempt,started:0},{link,attempt,started:'false'},{link,attempt,started:null},{link,attempt,started:false,extra:true},{link:'bad',attempt},{link,attempt:'bad',started:false}]){
+  tab.setItem(key,JSON.stringify(invalid));
+  assert.throws(()=>openReviewCalendar(origin+route,origin,tab,()=>{}));
+  assert.throws(()=>openReviewCalendar(origin+route+'#'+link,origin,tab,()=>assert.fail('must not consume fragment'),()=>assert.fail('must not rotate attempt')));
+ }
+});
