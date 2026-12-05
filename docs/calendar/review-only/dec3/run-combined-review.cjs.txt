@@ -57,12 +57,20 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([ingressName, ingressSource]);
     const poolName = 'candidate/lib/calendar/stripe-test-donor-pool-mount.ts';
     const poolSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-donor-pool-mount.ts.txt'));
-    if (sha(poolSource) !== '6c776860eb3afefdbcd47ac348026ace711eea547e83e3463edc3f1301facc70' || entries.some(e=>e[0]===poolName)) throw Error('Pool mount source checksum or layout mismatch');
+    if (sha(poolSource) !== '40badf90ad6623c042622c198ba331c1196e609a5c1145d000f9edb71c642be4' || entries.some(e=>e[0]===poolName)) throw Error('Pool mount source checksum or layout mismatch');
     entries.push([poolName,poolSource]);
     const poolTestName = 'donor-pool-mount.test.cjs';
     const poolTest = fs.readFileSync(path.join(path.dirname(manifestPath),poolTestName+'.txt'));
-    if (sha(poolTest) !== 'ab1ae3d8f52773a63b8ce11b5171ec1efee550c2cd779300f2141f9bee568bf3' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
+    if (sha(poolTest) !== '1b107e502dc51e1ad6ccf5448e1f134ec4355921da7c916614abbca1cd72313d' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
     entries.push([poolTestName,poolTest]);
+    const inventorySourceName='candidate/lib/calendar/stripe-test-donor-inventory.ts';
+    const inventorySource=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-donor-inventory.ts.txt'));
+    if(sha(inventorySource)!=='1234f54aa7a3a7c80f02193989c8527c318c267446b7ee985adc8fadd17fe336'||entries.some(e=>e[0]===inventorySourceName))throw Error('Inventory source checksum or layout mismatch');
+    entries.push([inventorySourceName,inventorySource]);
+    const inventoryTestName='donor-inventory.test.cjs';
+    const inventoryTest=fs.readFileSync(path.join(path.dirname(manifestPath),inventoryTestName+'.txt'));
+    if(sha(inventoryTest)!=='f438cda8f30cf6733d5b6bfcd093043670e794bf1685f55692dc69fa427efc3d'||entries.some(e=>e[0]===inventoryTestName))throw Error('Inventory test checksum or layout mismatch');
+    entries.push([inventoryTestName,inventoryTest]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
     if (sha(settlementSource) !== 'ec247990237b73411ccfd264aa5742f442ad4605e6a0b23f64c5a4901fa6ca30' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
@@ -94,7 +102,8 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
       ['rate-runtime-privilege-review.sql','d8bc1abc3b2aca7259b8006135658dec37a4b4015845c659985a926da36fce81'],
       ['donor-runtime-privilege-review.sql','0ef31e0aa26cbda526e76ed278cc3b404574bffaeb6e74eb117020c6ac81990a'],
       ['financial-expiry-runtime-privilege-review.sql','cdd88dc914627ec24315f7abe3e991a745abc2abb79cc69ae269cb1f800fca02'],
-      ['runtime-privilege-gate.sql','3717819663174bb2cf008944007777fd6d3453494e44a1337686d5fb02905668']
+      ['donor-inventory-review.sql','88b53fc02e62ad1debb98ee98943275ecfe4666203d252b159f132e01d37ac67'],
+      ['runtime-privilege-gate.sql','25d03292f99e17cdd944e685abfda63bd21d205b8fd5198ea0fdaa059ed10953']
     ];
     for (const [name,digest] of reviewSql) {
       const data=fs.readFileSync(path.join(path.dirname(manifestPath),name+'.txt'));

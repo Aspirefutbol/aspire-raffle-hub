@@ -1,0 +1,103 @@
+-- REVIEW ONLY / NOT A MIGRATION. Do not execute on a hosted database.
+-- Depends on exact baseline tables, pilot pin and donor owner ACL/RLS overlay.
+-- Donor read capability, never authenticated-adult impersonation or Data API.
+-- All active HELD inventory stays occupied until a committed release. Do not
+-- use the legacy adult read model's wall-clock availability shortcut.
+-- Gross PAID history is not net receipts; reversal accounting is separate.
+BEGIN;
+CREATE FUNCTION calendar_private.read_donor_inventory_review(p_link text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $$
+DECLARE
+ l calendar_private.checkout_links;
+ c public.campaigns;
+ cp public.campaign_participants;
+ cfg calendar_private.campaign_config;
+ org_id uuid;
+ camp_id uuid;
+ part_id uuid;
+ checked_at timestamptz;
+ day_grid jsonb;
+ invalid_count bigint;
+BEGIN
+ IF p_link IS NULL OR p_link !~ '^[0-9a-f]{64}$' THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links WHERE link_digest=p_link;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ org_id:=l.organization_id; camp_id:=l.campaign_id; part_id:=l.participant_id;
+ PERFORM calendar_private.assert_review_pilot_participant(org_id,camp_id,part_id);
+ -- Same authorization lock order as reserve; hold until the read transaction commits.
+ SELECT * INTO c FROM public.campaigns
+  WHERE id=camp_id AND organization_id=org_id FOR SHARE;
+ IF NOT FOUND OR c.campaign_type NOT IN ('calendar','sponsor_a_day') OR c.status<>'ACTIVE' OR c.archived_at IS NOT NULL THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO cp FROM public.campaign_participants
+  WHERE id=part_id AND organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR cp.status<>'active' THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM public.players p WHERE p.id=cp.player_id AND p.organization_id=org_id
+  AND p.status='active' AND p.archived_at IS NULL FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links
+  WHERE link_digest=p_link AND organization_id=org_id AND campaign_id=camp_id AND participant_id=part_id FOR SHARE;
+ IF NOT FOUND OR l.revoked_at IS NOT NULL THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO cfg FROM calendar_private.campaign_config
+  WHERE organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR NOT cfg.enabled THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ checked_at:=clock_timestamp();
+ IF l.expires_at<=checked_at OR c.starts_at IS NULL OR c.sales_close_at IS NULL
+  OR checked_at<c.starts_at OR checked_at>=c.sales_close_at THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ -- One statement/MVCC snapshot for both invariant checks and grid.
+ -- Only exact scoped rows; no raw identifiers, donor names or contact fields leave SQL.
+ WITH rs AS MATERIALIZED (
+  SELECT r.id,r.days,r.status,r.multiplier,r.checkout_session_id,r.total_cents
+  FROM calendar_private.reservations r
+  WHERE r.organization_id=org_id AND r.campaign_id=camp_id AND r.participant_id=part_id
+ ), ds AS MATERIALIZED (
+  SELECT d.reservation_id,d.day_no,d.state,r.status,r.multiplier
+  FROM calendar_private.reservation_days d LEFT JOIN rs r ON r.id=d.reservation_id
+  WHERE d.organization_id=org_id AND d.campaign_id=camp_id AND d.participant_id=part_id
+ ), violations AS (
+  SELECT 1 FROM ds WHERE status IS NULL OR
+   (state='RELEASED' AND status NOT IN ('EXPIRED','CANCELLED')) OR
+   (state<>'RELEASED' AND state<>status)
+  UNION ALL
+  SELECT 1 FROM rs r
+  WHERE r.status IN ('HELD','CHECKOUT_PENDING','PAID','REFUNDED') AND (
+   ARRAY(SELECT d.day_no::integer FROM ds d WHERE d.reservation_id=r.id AND d.state<>'RELEASED' ORDER BY d.day_no)
+    IS DISTINCT FROM ARRAY(SELECT x FROM unnest(r.days) x ORDER BY x)
+   OR (r.status IN ('CHECKOUT_PENDING','PAID','REFUNDED') AND NOT EXISTS(
+    SELECT 1 FROM calendar_private.checkout_intents i
+    JOIN calendar_private.checkout_intent_sessions s ON s.reservation_id=i.reservation_id
+    JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.provider_scope=i.provider_scope
+    WHERE i.reservation_id=r.id AND i.organization_id=org_id AND i.campaign_id=camp_id
+     AND i.participant_id=part_id AND i.amount_cents=r.total_cents AND s.session_id=r.checkout_session_id
+   ))
+  )
+ ), grid AS (
+  SELECT n.day_no,coalesce(d.state,'AVAILABLE') AS state,
+   CASE WHEN d.state='PAID' THEN d.multiplier ELSE NULL END AS paid_multiplier
+  FROM generate_series(1,31) n(day_no)
+  LEFT JOIN ds d ON d.day_no=n.day_no AND d.state<>'RELEASED'
+ )
+ SELECT (SELECT count(*) FROM violations),
+  jsonb_agg(jsonb_build_object('day',day_no,'state',state,'paidMultiplier',paid_multiplier) ORDER BY day_no)
+ INTO invalid_count,day_grid FROM grid;
+ IF invalid_count<>0 OR jsonb_array_length(day_grid)<>31 THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ RETURN jsonb_build_object('mode',cfg.mode,'fixedMultiplier',
+  CASE WHEN cfg.mode='fixed' THEN cfg.fixed_multiplier ELSE NULL END,'days',day_grid);
+END;
+$$;
+-- Same existing owner and narrow login as donor reserve; no new table grants.
+-- Review exact owner transfer, default ACLs and lock/RLS semantics first.
+REVOKE ALL ON FUNCTION calendar_private.read_donor_inventory_review(text) FROM PUBLIC,anon,authenticated,service_role,
+ calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_donor_owner;
+ALTER FUNCTION calendar_private.read_donor_inventory_review(text) OWNER TO calendar_test_donor_owner;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_donor_owner;
+GRANT EXECUTE ON FUNCTION calendar_private.read_donor_inventory_review(text) TO calendar_test_donor_runtime;
+ROLLBACK;

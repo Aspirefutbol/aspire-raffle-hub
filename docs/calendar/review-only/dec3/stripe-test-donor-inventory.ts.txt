@@ -1,0 +1,79 @@
+import {calendarCapabilityDigest} from './stripe-test-donor-boundary';
+import {createCheckoutPrimary,type PrimaryPool} from './checkout-primary-driver';
+import {createReviewDonorRateIngress,type RatePort} from './stripe-test-donor-rate';
+
+// REVIEW ONLY. No native route registration or real database access here.
+// A committed inventory projection, never a substitute for atomic reserve.
+// Gross historical PAID sponsorship is NOT net cash after refunds/disputes.
+export const inventoryPath='/api/calendar/test/inventory';
+export const inventorySql='select calendar_private.read_donor_inventory_review($1) as value';
+const states=['AVAILABLE','HELD','CHECKOUT_PENDING','PAID','REFUNDED'] as const;
+const invalid=()=>Error('TEST calendar inventory unavailable.');
+const exact=(v:unknown,keys:readonly string[]):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+const multiplier=(m:unknown):m is number=>typeof m==='number'&&Number.isInteger(m)&&m>=1&&m<=5;
+export function parseReviewDonorInventory(v:unknown){
+ if(!exact(v,['mode','fixedMultiplier','days'])||!(v.mode==='supporter_choice'||v.mode==='fixed')||
+   !(v.mode==='fixed'?multiplier(v.fixedMultiplier):v.fixedMultiplier===null)||
+   !Array.isArray(v.days)||v.days.length!==31)throw invalid();
+ let base=0,extra=0,paid=0;
+ const days=v.days.map((d:unknown,i:number)=>{
+  if(!exact(d,['day','state','paidMultiplier'])||d.day!==i+1||
+    typeof d.state!=='string'||!states.some(s=>s===d.state)||
+    !(d.state==='PAID'?multiplier(d.paidMultiplier):d.paidMultiplier===null))throw invalid();
+  if(d.state==='PAID'){
+   const m=d.paidMultiplier as number;
+   base+=(i+1)*100;extra+=(i+1)*100*(m-1);paid++;
+  }
+  return {day:i+1,state:d.state as typeof states[number],paidMultiplier:d.paidMultiplier as number|null};
+ });
+ return {mode:v.mode,fixedMultiplier:v.fixedMultiplier as number|null,days,sponsoredDayCount:paid,
+   grossPaidBaseCents:base,grossPaidAdditionalImpactCents:extra,grossPaidTotalCents:base+extra,
+   accounting:'gross-history-not-net' as const};
+}
+const response=(status:number,body:unknown={error:'TEST calendar unavailable; retry or reconcile.'})=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});
+async function readBody(request:Request):Promise<unknown>{
+ const length=request.headers.get('content-length');
+ if(length!==null&&(!/^[0-9]{1,10}$/.test(length)||Number(length)>4096))throw invalid();
+ if(!request.body)throw invalid();
+ const reader=request.body.getReader(),chunks:Uint8Array[]=[];
+ let size=0,timedOut=false;
+ const timer=setTimeout(()=>{timedOut=true;void reader.cancel().catch(()=>{});},5000);
+ try{
+  while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>4096)throw invalid();chunks.push(value);}
+  if(timedOut||request.signal.aborted||(length!==null&&size!==Number(length)))throw invalid();
+  const bytes=new Uint8Array(size);let at=0;for(const c of chunks){bytes.set(c,at);at+=c.byteLength;}
+  return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+ }finally{clearTimeout(timer);void reader.cancel().catch(()=>{});}
+}
+export function createReviewDonorInventory(primary:PrimaryPool,rate:RatePort,siteOrigin:string){
+ const origin=new URL(siteOrigin);
+ if(origin.protocol!=='https:'||origin.origin!==siteOrigin)throw invalid();
+ const db=createCheckoutPrimary(primary);
+ return async(request:Request,verifiedClientKey:string):Promise<Response>=>{
+  try{
+   const url=new URL(request.url);
+   if(url.origin!==siteOrigin||url.pathname!==inventoryPath||url.search||url.hash)return response(404);
+   if(request.method!=='POST')return response(405);
+   if(request.headers.get('origin')!==siteOrigin)return response(403);
+   const fetchSite=request.headers.get('sec-fetch-site');
+   if(fetchSite!==null&&fetchSite!=='same-origin')return response(403);
+   if(!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get('content-type')??'')||request.headers.has('content-encoding'))return response(415);
+   const ingress=createReviewDonorRateIngress(rate,async()=>verifiedClientKey);
+   const client=await ingress.clientKey(request);
+   if(!await ingress.admit([{key:'calendar:test:global',limit:300,windowSeconds:60},{key:'calendar:test:client:'+client,limit:30,windowSeconds:60}]))return response(429);
+   let body:unknown;try{body=await readBody(request);}catch{return response(400);}
+   if(!exact(body,['link','attempt']))return response(400);
+   let link:string,attempt:string;
+   try{link=calendarCapabilityDigest('link',body.link);attempt=calendarCapabilityDigest('attempt',body.attempt);}catch{return response(400);}
+   // Reuse the existing atomic cap lane. Attempt is a rate bucket only for
+   // this read, not an authorization credential. Link is the sole capability.
+   if(!await ingress.admit([{key:'calendar:test:link:'+link,limit:60,windowSeconds:60},{key:'calendar:test:attempt:'+attempt,limit:10,windowSeconds:60}]))return response(429);
+   const snapshot=await db.transaction(async tx=>{
+    const result=await tx.query(inventorySql,[link]);
+    if(result.rows.length!==1)throw invalid();
+    return parseReviewDonorInventory(result.rows[0].value);
+   });
+   return response(200,snapshot);
+  }catch{return response(503);}
+ };
+}

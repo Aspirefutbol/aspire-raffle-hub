@@ -1,12 +1,13 @@
 import {createReviewDonorRuntime} from './stripe-test-donor-runtime';
 import {createReviewNetlifyDonorAdapter,type PlatformContext} from './stripe-test-netlify-donor-adapter';
 import type {PrimaryPool} from './checkout-primary-driver';
+import {createReviewDonorInventory,inventoryPath,inventorySql} from './stripe-test-donor-inventory';
 import type {RatePort} from './stripe-test-donor-rate';
 import type {AccountBoundStripeTestConfig} from './stripe-test-provider-scope';
 
 // REVIEW ONLY: proposed native Netlify function composition. Do not register,
 // instantiate with real credentials, or grant these proposed roles before approval.
-export const donorMountPaths=['/api/calendar/test/reserve','/api/calendar/test/checkout'] as const;
+export const donorMountPaths=['/api/calendar/test/reserve','/api/calendar/test/checkout',inventoryPath] as const;
 const donorRole='calendar_test_donor_runtime',rateRole='calendar_test_rate_runtime';
 type Endpoint={host:string;database:string;ca:string;donorPassword:string;ratePassword:string};
 type PoolOptions={host:string;port:5432;database:string;user:string;password:string;ssl:{rejectUnauthorized:true;ca:string};max:2;connectionTimeoutMillis:3000;idleTimeoutMillis:10000;statement_timeout:5000;lock_timeout:3000;idle_in_transaction_session_timeout:10000;options:string;application_name:string};
@@ -43,7 +44,7 @@ export function createReviewDonorPoolPorts(factory:PoolFactory,e:Endpoint):{prim
   const reserve='select calendar_private.reserve_donor_review($1,$2,$3::integer[],$4,$5,$6) as value';
   const snapshot='select calendar_private.durable_checkout_snapshot($1,$2) as value';
   const write='select calendar_private.durable_checkout_write($1,$2,$3,$4::jsonb,$5,$6) as value';
-  let state:'idle'|'open'|'done'='idle',phase:'empty'|'reserved'|'read'|'written'='empty';
+  let state:'idle'|'open'|'done'='idle',phase:'empty'|'reserved'|'read'|'written'|'inventory'='empty';
   let released=false,busy=false,uncertain=false,aborted=false;
   let scope:unknown[]=[];
   return {async query(sql,params){
@@ -54,15 +55,16 @@ export function createReviewDonorPoolPorts(factory:PoolFactory,e:Endpoint):{prim
    const commit=state==='open'&&!aborted&&phase!=='empty'&&sql==='COMMIT'&&n===0;
    const reserving=state==='open'&&!aborted&&phase==='empty'&&sql===reserve&&n===6;
    const reading=state==='open'&&!aborted&&phase==='empty'&&sql===snapshot&&n===2;
+   const inventoryReading=state==='open'&&!aborted&&phase==='empty'&&sql===inventorySql&&n===1;
    const writing=state==='open'&&!aborted&&phase==='read'&&sql===write&&n===6&&params?.[0]===scope[0]&&params?.[1]===scope[1]&&['intent','observe','attach'].includes(String(params?.[2]));
-   if(!begin&&!rollback&&!commit&&!reserving&&!reading&&!writing)throw unavailable();
+   if(!begin&&!rollback&&!commit&&!reserving&&!reading&&!writing&&!inventoryReading)throw unavailable();
    if(reading)scope=[params?.[0],params?.[1]];
    busy=true;
    try{
     const result=await c.query(sql,params);
     if(begin)state='open';
     if(rollback||commit)state='done';
-    if(reserving)phase='reserved';if(reading)phase='read';if(writing)phase='written';
+    if(reserving)phase='reserved';if(reading)phase='read';if(writing)phase='written';if(inventoryReading)phase='inventory';
     return {rows:result.rows.map(r=>({value:r.value}))};
    }catch{
     if(begin||rollback||commit)uncertain=true;else aborted=true;
@@ -82,7 +84,9 @@ export function createReviewDonorPoolPorts(factory:PoolFactory,e:Endpoint):{prim
 }
 export function createReviewNetlifyDonorMount(factory:PoolFactory,endpoint:Endpoint,config:AccountBoundStripeTestConfig,expectedSiteId:string,rateKey:Uint8Array){
  const {primary,rate}=createReviewDonorPoolPorts(factory,endpoint);
- const handler=createReviewNetlifyDonorAdapter(createReviewDonorRuntime(primary,rate,config),expectedSiteId,rateKey);
+ const donor=createReviewDonorRuntime(primary,rate,config);
+ const inventory=createReviewDonorInventory(primary,rate,config.siteOrigin);
+ const handler=createReviewNetlifyDonorAdapter((request,client)=>new URL(request.url).pathname===inventoryPath?inventory(request,client):donor(request,client),expectedSiteId,rateKey);
  // Future platform entrypoint: export this handler and exact donorMountPaths.
  // Never pass a context reconstructed from HTTP input. No live mount in this file.
  return (request:Request,context:PlatformContext|undefined)=>handler(request,context);
