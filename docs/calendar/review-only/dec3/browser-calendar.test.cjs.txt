@@ -1,0 +1,57 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar}=require('./compiled/stripe-test-browser-calendar.js');
+const {newCalendarCapability}=require('./compiled/stripe-test-donor-boundary.js');
+const origin='https://synthetic.example',route='/calendar/aspire-south',link=newCalendarCapability('link'),attempt=newCalendarCapability('attempt');
+const selection={days:[31,1],multiplier:5,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
+const reply=(x,status=200)=>new Response(JSON.stringify(x),{status,headers:{'content-type':'application/json'}});
+function store(){const m=new Map();return {m,getItem:k=>m.get(k)??null,setItem:(k,v)=>m.set(k,v),removeItem:k=>m.delete(k)};}
+const inventory=(state='AVAILABLE',m=1)=>({mode:'supporter_choice',fixedMultiplier:null,days:Array.from({length:31},(_,i)=>({day:i+1,state:i===0?state:'AVAILABLE',paidMultiplier:i===0&&state==='PAID'?m:null})),sponsoredDayCount:state==='PAID'?1:0,grossPaidBaseCents:state==='PAID'?100:0,grossPaidAdditionalImpactCents:state==='PAID'?(m-1)*100:0,grossPaidTotalCents:state==='PAID'?m*100:0,accounting:'gross-history-not-net'});
+test('fragment consumed; same-tab return retains attempt, never proves payment; clear removes scope',()=>{
+ const tab=store(),calls=[],open=href=>openReviewCalendar(href,origin,tab,p=>calls.push(p),()=>attempt);
+ assert.deepEqual(open(origin+route+'#'+link),{link,attempt,returning:false});
+ assert.deepEqual(open(origin+route+'?checkout=verifying'),{link,attempt,returning:true});
+ assert.deepEqual(open(origin+route+'?checkout=cancelled'),{link,attempt,returning:true});
+ assert.deepEqual(calls,[route,route,route]);assert.equal(tab.m.size,1);
+ clearReviewCalendar(tab);assert.throws(()=>open(origin+route));
+});
+test('fresh tab, bad token, query capability and foreign origin fail closed',()=>{
+ for(const href of [origin+route+'?checkout=verifying',origin+route+'?link='+link,origin+route+'#'+attempt,'https://wrong.example'+route+'#'+link,origin+route+'?checkout=verifying#'+link]){
+  const tab=store();assert.throws(()=>openReviewCalendar(href,origin,tab,()=>assert.fail('unexpected rewrite'),()=>attempt));assert.equal(tab.m.size,0);
+ }
+ const a=newReviewBrowserAttempt({getRandomValues:b=>{b.fill(255);return b;}});
+ assert.equal(a,'aspa1_'+'_'.repeat(42)+'8');
+});
+test('exact scoped transport, held response and checkout do not fabricate PAID; inventory refresh is authoritative',async()=>{
+ let state='AVAILABLE';const calls=[];
+ const client=createReviewBrowserCalendar({link,attempt},async(path,opts)=>{
+  calls.push([path,opts]);const b=JSON.parse(opts.body);assert.equal(b.link,link);assert.equal(b.attempt,attempt);
+  if(path.endsWith('/inventory'))return reply(inventory(state,5));
+  if(path.endsWith('/reserve')){assert.deepEqual(b.selection.days,[1,31]);state='HELD';return reply({status:'HELD',days:[1,31],multiplier:5,totalCents:16000,expiresAt:'2030-01-01T00:00:00Z',replayed:false});}
+  state='CHECKOUT_PENDING';return reply({url:'https://checkout.stripe.com/c/pay/cs_test_synthetic#test',expiresAtEpochSeconds:1900000000});
+ });
+ assert.equal((await client.inventory()).grossPaidTotalCents,0);
+ assert.equal((await client.reserve(selection)).status,'HELD');
+ assert.match((await client.checkout()).url,/cs_test_/);
+ assert.equal((await client.inventory()).sponsoredDayCount,0);
+ state='PAID';assert.equal((await client.inventory()).grossPaidTotalCents,500);
+ for(const [p,o] of calls){assert.match(p,/^\/api\/calendar\/test\/(inventory|reserve|checkout)$/);assert.equal(o.redirect,'error');assert.equal(o.credentials,'omit');assert.equal(o.referrerPolicy,'no-referrer');assert.equal(o.cache,'no-store');}
+});
+test('ambiguous reserve retry reuses exact capability and selection; altered selection rejected',async()=>{
+ const calls=[];const c=createReviewBrowserCalendar({link,attempt},async(p,o)=>{calls.push(o.body);if(calls.length===1)throw Error('lost response');return reply({status:'HELD',days:[1,31],multiplier:5,totalCents:16000,expiresAt:'2030-01-01T00:00:00Z',replayed:true});});
+ await assert.rejects(c.reserve(selection));await assert.rejects(c.reserve({...selection,multiplier:1}));
+ assert.equal((await c.reserve(selection)).replayed,true);assert.equal(calls.length,2);assert.equal(calls[0],calls[1]);
+});
+test('malformed or over-disclosing inventory, inconsistent pricing and unsafe checkout URL rejected',async()=>{
+ for(const mutate of [v=>v.days.pop(),v=>v.days[0].state='UNKNOWN',v=>v.grossPaidTotalCents=5,v=>v.playerId='other']){
+  const v=inventory();mutate(v);await assert.rejects(createReviewBrowserCalendar({link,attempt},async()=>reply(v)).inventory());
+ }
+ for(const url of ['https://checkout.stripe.com.evil.invalid/c/pay/cs_test_synthetic','https://checkout.stripe.com/c/pay/cs_live_synthetic','https://user@checkout.stripe.com/c/pay/cs_test_synthetic']){
+  await assert.rejects(createReviewBrowserCalendar({link,attempt},async()=>reply({url,expiresAtEpochSeconds:1900000000})).checkout());
+ }
+ await assert.rejects(createReviewBrowserCalendar({link,attempt},async()=>reply({status:'HELD',days:[1,31],multiplier:5,totalCents:1,expiresAt:'2030-01-01T00:00:00Z',replayed:false})).reserve(selection));
+});
+test('overlapping user actions cannot send a second request',async()=>{
+ let finish,calls=0;const c=createReviewBrowserCalendar({link,attempt},async()=>{calls++;return new Promise(r=>{finish=r;});});
+ const first=c.inventory();await assert.rejects(c.reserve(selection));await assert.rejects(c.checkout());assert.equal(calls,1);finish(reply(inventory()));await first;
+});

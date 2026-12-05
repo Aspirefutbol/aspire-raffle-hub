@@ -1,0 +1,101 @@
+// REVIEW ONLY. Browser transport for the existing Aspire South view; no route registration.
+// The UI must show TEST, never accept real donor details and never infer payment from a redirect.
+const route='/calendar/aspire-south';
+const storageKey='aspire-south-test-return-v1';
+const bad=()=>Error('TEST calendar unavailable; retry or reconcile.');
+const exact=(v:unknown,keys:string[]):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+const valid=(kind:'link'|'attempt',v:unknown):v is string=>typeof v==='string'&&new RegExp('^'+(kind==='link'?'aspl1_':'aspa1_')+'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$').test(v);
+const mult=(v:unknown):v is number=>typeof v==='number'&&Number.isInteger(v)&&v>=1&&v<=5;
+const states=['AVAILABLE','HELD','CHECKOUT_PENDING','PAID','REFUNDED'] as const;
+type Caps={link:string;attempt:string};
+type Selection={days:number[];multiplier:number;supporterName:string;supporterEmail:string};
+type TabStore=Pick<Storage,'getItem'|'setItem'|'removeItem'>;
+export function newReviewBrowserAttempt(random:Pick<Crypto,'getRandomValues'>=globalThis.crypto){
+ const bytes=random.getRandomValues(new Uint8Array(32));
+ const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+ let bits=0,acc=0,result='';
+ for(const b of bytes){acc=(acc<<8)|b;bits+=8;while(bits>=6){bits-=6;result+=alphabet[(acc>>>bits)&63];}}
+ if(bits)result+=alphabet[(acc<<(6-bits))&63];
+ return 'aspa1_'+result;
+}
+// Fragment-only share links; never use a query token. Proposed tab-scoped
+// storage is a review decision: enables same-tab return but is readable by
+// same-origin JS. No localStorage, cookies, contact data, or checkout URL saved.
+// Call before analytics or third-party scripts; replace() must use history.replaceState.
+export function openReviewCalendar(href:string,origin:string,store:TabStore,replace:(path:string)=>void,makeAttempt=()=>newReviewBrowserAttempt()){
+ const u=new URL(href),site=new URL(origin);
+ if(site.protocol!=='https:'||site.origin!==origin||u.origin!==origin||u.pathname!==route||u.username||u.password)throw bad();
+ if(u.hash){
+  if(u.search)throw bad();
+  const link=u.hash.slice(1);
+  if(!valid('link',link))throw bad();
+  const attempt=makeAttempt();
+  if(!valid('attempt',attempt))throw bad();
+  store.removeItem(storageKey);
+  replace(route);
+  store.setItem(storageKey,JSON.stringify({link,attempt}));
+  return {link,attempt,returning:false as const};
+ }
+ // Same-tab reload/Stripe return can recover capabilities. Query hints are
+ // never payment evidence; a newly opened tab without saved scope fails closed.
+ if(u.search!==''&&u.search!=='?checkout=verifying'&&u.search!=='?checkout=cancelled')throw bad();
+ const raw=store.getItem(storageKey);
+ if(!raw)throw bad();
+ let caps:unknown;try{caps=JSON.parse(raw);}catch{throw bad();}
+ if(!exact(caps,['link','attempt'])||!valid('link',caps.link)||!valid('attempt',caps.attempt))throw bad();
+ if(u.search)replace(route);
+ return {link:caps.link,attempt:caps.attempt,returning:u.search!==''};
+}
+export function clearReviewCalendar(store:TabStore){store.removeItem(storageKey);}
+export function parseReviewBrowserInventory(v:unknown){
+ if(!exact(v,['mode','fixedMultiplier','days','sponsoredDayCount','grossPaidBaseCents','grossPaidAdditionalImpactCents','grossPaidTotalCents','accounting'])||!(v.mode==='fixed'?mult(v.fixedMultiplier):v.mode==='supporter_choice'&&v.fixedMultiplier===null)||v.accounting!=='gross-history-not-net'||!Array.isArray(v.days)||v.days.length!==31)throw bad();
+ let base=0,extra=0,count=0;
+ const days=v.days.map((d:unknown,i:number)=>{
+  if(!exact(d,['day','state','paidMultiplier'])||d.day!==i+1||!states.some(s=>s===d.state)||!(d.state==='PAID'?mult(d.paidMultiplier):d.paidMultiplier===null))throw bad();
+  if(d.state==='PAID'){base+=(i+1)*100;extra+=(i+1)*100*((d.paidMultiplier as number)-1);count++;}
+  return {day:i+1,state:d.state as typeof states[number],paidMultiplier:d.paidMultiplier as number|null};
+ });
+ if(v.sponsoredDayCount!==count||v.grossPaidBaseCents!==base||v.grossPaidAdditionalImpactCents!==extra||v.grossPaidTotalCents!==base+extra)throw bad();
+ return {mode:v.mode as 'fixed'|'supporter_choice',fixedMultiplier:v.fixedMultiplier as number|null,days,sponsoredDayCount:count,grossPaidBaseCents:base,grossPaidAdditionalImpactCents:extra,grossPaidTotalCents:base+extra,accounting:'gross-history-not-net' as const};
+}
+const selection=(s:Selection)=>{
+ if(!exact(s,['days','multiplier','supporterName','supporterEmail'])||!Array.isArray(s.days)||!s.days.length||s.days.length>31||s.days.some(d=>!Number.isInteger(d)||d<1||d>31)||new Set(s.days).size!==s.days.length||!mult(s.multiplier)||typeof s.supporterName!=='string'||typeof s.supporterEmail!=='string')throw bad();
+ const name=s.supporterName.trim(),email=s.supporterEmail.trim().toLowerCase();
+ if(!name||name.length>200||email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||/[\x00-\x1f\x7f]/.test(name+email))throw bad();
+ return {days:[...s.days].sort((a,b)=>a-b),multiplier:s.multiplier,supporterName:name,supporterEmail:email};
+};
+export function createReviewBrowserCalendar(caps:Caps,request:typeof fetch=globalThis.fetch){
+ if(!valid('link',caps.link)||!valid('attempt',caps.attempt))throw bad();
+ const scope={link:caps.link,attempt:caps.attempt};
+ let busy=false,locked:Selection|undefined;
+ // One in-flight operation per client; retain exact attempted selection in
+ // memory after uncertain reserve. Never mint a replacement attempt on error.
+ async function post(action:'inventory'|'reserve'|'checkout',body:object){
+  if(busy)throw bad();busy=true;
+  try{
+   const r=await request('/api/calendar/test/'+action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...scope,...body}),cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',mode:'same-origin'});
+   if(r.status!==200||!/^application\/json(?:;|$)/i.test(r.headers.get('content-type')??''))throw bad();
+   return await r.json() as unknown;
+  }catch{throw bad();}finally{busy=false;}
+ }
+ return {
+  async inventory(){return parseReviewBrowserInventory(await post('inventory',{}));},
+  async reserve(input:Selection){
+   const s=selection(input);
+   if(busy||locked&&JSON.stringify(locked)!==JSON.stringify(s))throw bad();
+   locked=s;
+   const r=await post('reserve',{selection:s});
+   if(!exact(r,['status','days','multiplier','totalCents','expiresAt','replayed'])||!(r.status==='HELD'||r.status==='CHECKOUT_PENDING')||!Array.isArray(r.days)||r.days.length!==s.days.length||!s.days.every((d,i)=>d===(r.days as unknown[])[i])||r.multiplier!==s.multiplier||r.totalCents!==s.days.reduce((a,b)=>a+b,0)*100*s.multiplier||typeof r.expiresAt!=='string'||!Number.isFinite(Date.parse(r.expiresAt))||typeof r.replayed!=='boolean')throw bad();
+   return {status:r.status,days:s.days,multiplier:s.multiplier,totalCents:r.totalCents,expiresAt:r.expiresAt,replayed:r.replayed};
+  },
+  // After reload the same attempt can reconcile checkout without reconstructing
+  // PII. Never automatically redirect; UI must explicitly choose navigation.
+  async checkout(){
+   const r=await post('checkout',{});
+   if(!exact(r,['url','expiresAtEpochSeconds'])||typeof r.url!=='string'||typeof r.expiresAtEpochSeconds!=='number'||!Number.isSafeInteger(r.expiresAtEpochSeconds)||r.expiresAtEpochSeconds<=0)throw bad();
+   let u:URL;try{u=new URL(r.url);}catch{throw bad();}
+   if(u.origin!=='https://checkout.stripe.com'||u.username||u.password||!/^\/c\/pay\/cs_test_[A-Za-z0-9_]{3,248}$/.test(u.pathname))throw bad();
+   return {url:u.toString(),expiresAtEpochSeconds:r.expiresAtEpochSeconds};
+  }
+ };
+}

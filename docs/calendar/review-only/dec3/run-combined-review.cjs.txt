@@ -71,6 +71,14 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     const inventoryTest=fs.readFileSync(path.join(path.dirname(manifestPath),inventoryTestName+'.txt'));
     if(sha(inventoryTest)!=='f438cda8f30cf6733d5b6bfcd093043670e794bf1685f55692dc69fa427efc3d'||entries.some(e=>e[0]===inventoryTestName))throw Error('Inventory test checksum or layout mismatch');
     entries.push([inventoryTestName,inventoryTest]);
+    const browserName='candidate/lib/calendar/stripe-test-browser-calendar.ts';
+    const browser=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-browser-calendar.ts.txt'));
+    if(sha(browser)!=='2d05d4a15bc4741fddfca0367c85829ab7ced816d35b6be4dfd9aea1891c126a'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
+    entries.push([browserName,browser]);
+    const browserTestName='browser-calendar.test.cjs';
+    const browserTest=fs.readFileSync(path.join(path.dirname(manifestPath),browserTestName+'.txt'));
+    if(sha(browserTest)!=='cea0e9ea99b042616ae046ece7677845f719d26d4025c7c4ce54232d96d9715b'||entries.some(e=>e[0]===browserTestName))throw Error('Browser transport test checksum or layout mismatch');
+    entries.push([browserTestName,browserTest]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
     if (sha(settlementSource) !== 'ec247990237b73411ccfd264aa5742f442ad4605e6a0b23f64c5a4901fa6ca30' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
