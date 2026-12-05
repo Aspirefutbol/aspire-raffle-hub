@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFactory,createReviewProviderTransport}=require('./compiled/stripe-test-calendar-composition');
+const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFactory,createReviewProviderTransport,createReviewPinnedCalendarEntrypoint}=require('./compiled/stripe-test-calendar-composition');
 const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example',ctx={site:{id:site},ip:'192.0.2.1'};
 const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
 const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
@@ -157,4 +157,32 @@ test('provider deadline aborts a pending synthetic call without retry',async()=>
   await assert.rejects(transport('https://synthetic.example/provider'),{name:'TimeoutError'});
   assert.equal(calls,1);
  }finally{clearTimeout(keepalive);}
+});
+
+test('pinned TEST entrypoint rejects site, database, provider and transport drift before allocating pools',async()=>{
+ const options=[],ended=[];
+ class Pg {
+  constructor(o){options.push(o);}
+  on(){}
+  async connect(){assert.fail('no database access in entrypoint construction');}
+  async end(){ended.push(true);}
+ }
+ const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo'};
+ const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:{...config.providerScope}};
+ const mount=(p=pin,e=endpoint,i=provider,id=site)=>createReviewPinnedCalendarEntrypoint(Pg,p,e,i,secret,id,key);
+ for(const bad of [{...pin,mode:'production'},{...pin,siteId:'other'},{...pin,siteOrigin:'https://other.example'},{...pin,databaseHost:'other.example'},{...pin,databaseName:'other'},{...pin,accountId:'acct_other'},{...pin,markerPriceId:'price_other'}]){
+  await assert.rejects(mount(bad),{message:'TEST calendar composition unavailable.'});
+ }
+ await assert.rejects(mount(pin,{...endpoint,host:'other.example'}));
+ await assert.rejects(mount(pin,endpoint,{...provider,request:config.request}));
+ await assert.rejects(mount(pin,endpoint,{...provider,providerScope:{...provider.providerScope,accountId:'acct_other'}}));
+ assert.equal(options.length,0);
+ const c=await mount();
+ try{
+  assert.equal(options.length,4);
+  assert.ok(options.every(o=>o.host===pin.databaseHost&&o.database===pin.databaseName&&o.ssl.rejectUnauthorized));
+  assert.equal((await c.handle(req(reserve),{site:{id:'other'}})).status,503);
+  assert.equal((await c.handle(new Request('https://other.example'+reserve,{method:'POST'}),ctx)).status,404);
+ }finally{await c.close();}
+ assert.equal(ended.length,4);
 });

@@ -144,3 +144,32 @@ export function createReviewPgFactory(Pool:PgConstructor):Factory {
   };
  };
 }
+
+/** REVIEW ONLY: explicit entrypoint boundary for the future approved TEST
+ * mount. The independent deployment manifest must supply these non-secret
+ * pins; never derive them from incoming requests or credential settings.
+ * This does not provision, deploy, or prove a real site's isolation.
+ */
+export type ReviewDeploymentPin=Readonly<{
+ mode:'isolated-test';siteId:string;siteOrigin:string;databaseHost:string;
+ databaseName:string;accountId:string;markerPriceId:string;
+}>;
+export async function createReviewPinnedCalendarEntrypoint(
+ Pool:PgConstructor,pin:ReviewDeploymentPin,endpoint:Endpoint,
+ input:AccountBoundStripeTestConfig,webhookSecret:string,siteId:string,rateKey:Uint8Array
+){
+ // Fail before constructing any pools. In a real entrypoint the reviewed
+ // pins must be independent of environment-provided connection parameters.
+ // Disallow a custom provider fetch in this entrypoint; test injection
+ // belongs exclusively in the lower-level offline composition.
+ if(!pin||pin.mode!=='isolated-test'||pin.siteId!==siteId||
+    pin.siteOrigin!==input.siteOrigin||pin.databaseHost!==endpoint.host||
+    pin.databaseName!==endpoint.database||pin.accountId!==input.providerScope?.accountId||
+    pin.markerPriceId!==input.providerScope?.markerPriceId||input.request!==undefined||
+    typeof pin.databaseHost!=='string'||typeof pin.databaseName!=='string'||
+    typeof pin.accountId!=='string'||typeof pin.markerPriceId!=='string')throw unavailable();
+ return createReviewCalendarComposition(createReviewPgFactory(Pool),{...endpoint},
+  {secretKey:input.secretKey,siteOrigin:pin.siteOrigin,
+   providerScope:{accountId:pin.accountId,markerPriceId:pin.markerPriceId}},
+  webhookSecret,pin.siteId,new Uint8Array(rateKey));
+}
