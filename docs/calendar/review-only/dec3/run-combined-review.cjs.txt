@@ -21,7 +21,7 @@ for (const name of ['node:dns','node:dns/promises']) {
 }
 globalThis.fetch = deny;
 `;
-function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
+function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
   const raw = fs.readFileSync(manifestPath);
   if (sha(raw) !== expected) throw Error('Exact manifest digest mismatch');
   const m = JSON.parse(raw.toString('utf8'));
@@ -106,6 +106,46 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
       entries.push(['sql-review/'+name,data]);
     }
   }
+  return entries;
+}
+// Reviewer export is derived from the same exact loader as CI, including all
+// sidecars. SQL and all other sources are inert text in this export, not an
+// installation tree. No caller-chosen destination, provider or SQL execution.
+function exportReview(manifestPath) {
+  const entries = loadEntries(manifestPath);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aspire-exact-review-'));
+  try {
+    const inventory = entries.map(([name,data]) => {
+      const exported = 'sources/' + name + '.txt';
+      const target = path.join(dir,exported);
+      fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700});
+      fs.writeFileSync(target,data,{flag:'wx',mode:0o600});
+      if (sha(fs.readFileSync(target)) !== sha(data)) throw Error('Export readback mismatch: '+name);
+      return {name,exported,sha256:sha(data),bytes:data.length};
+    });
+    const index = {version:1,baseManifestSha256:EXPECTED,reviewOnly:true,sqlExecuted:false,files:inventory};
+    fs.writeFileSync(path.join(dir,'REVIEW-INVENTORY.json'),JSON.stringify(index,null,2)+'\n',{flag:'wx',mode:0o600});
+    return {dir,index};
+  } catch(err) { fs.rmSync(dir,{recursive:true,force:true}); throw err; }
+}
+function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
+  const entries = loadEntries(manifestPath,expected,expectedCount);
+  let reviewExportVerified = false;
+  if (expected === EXPECTED) {
+    const exported = exportReview(manifestPath);
+    try {
+      const index = JSON.parse(fs.readFileSync(path.join(exported.dir,'REVIEW-INVENTORY.json'),'utf8'));
+      if (index.files.length !== entries.length || index.baseManifestSha256 !== EXPECTED ||
+          index.reviewOnly !== true || index.sqlExecuted !== false) throw Error('Review inventory mismatch');
+      for (let i=0;i<entries.length;i++) {
+        const [name,data]=entries[i], record=index.files[i];
+        if (record.name!==name || record.exported!=='sources/'+name+'.txt' ||
+            record.sha256!==sha(data) || record.bytes!==data.length ||
+            !fs.readFileSync(path.join(exported.dir,record.exported)).equals(data)) throw Error('Review export mismatch: '+name);
+      }
+      reviewExportVerified=true;
+    } finally { fs.rmSync(exported.dir,{recursive:true,force:true}); }
+  }
   const sources = entries.map(e=>e[0]).filter(n=>n.endsWith('.ts'));
   const tests = entries.map(e=>e[0]).filter(n=>n.endsWith('.test.cjs'));
   if (!sources.length || !tests.length) throw Error('Missing runtime sources or tests');
@@ -123,12 +163,17 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
     const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
-    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,sqlExecuted:false};
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,reviewExportVerified,reviewEntryCount:entries.length,sqlExecuted:false};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
-module.exports={run};
+module.exports={run,exportReview};
 if(require.main===module){
-  if(process.argv.length!==5) throw Error('Usage: node run-combined-review.cjs <exact manifest> <installed typescript/bin/tsc> <installed @types directory>');
-  const result=run(...process.argv.slice(2)); console.log(JSON.stringify(result));
-  if(result.status!=='AVAILABLE_MOCK_SUITES_PASSED')process.exitCode=1;
+  if(process.argv.length===4 && process.argv[2]==='--extract-review') {
+    const {dir,index}=exportReview(process.argv[3]);
+    console.log(JSON.stringify({directory:dir,reviewEntryCount:index.files.length,reviewOnly:true,sqlExecuted:false}));
+  } else {
+    if(process.argv.length!==5) throw Error('Usage: node run-combined-review.cjs <exact manifest> <installed typescript/bin/tsc> <installed @types directory> OR --extract-review <exact manifest>');
+    const result=run(...process.argv.slice(2)); console.log(JSON.stringify(result));
+    if(result.status!=='AVAILABLE_MOCK_SUITES_PASSED')process.exitCode=1;
+  }
 }
