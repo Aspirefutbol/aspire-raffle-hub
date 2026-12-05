@@ -88,11 +88,12 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     // The rate privilege proposal follows the baseline donor-rate SQL; it
     // is a rollback-only draft, not an approved owner transfer. The catalog
     // gate is a separate read-only post-install check. Donor definer proposal follows the pilot overlay;
-    // financial and expiry definer conversions remain unresolved. No SQL is executed here.
+    // financial and expiry definer proposals follow the pilot overlay. No SQL is executed here.
     const reviewSql = [
       ['pilot-scope-review.sql','fb2b9fbe9550fb78225d732ab6f6bf63c98ab98cc9584d8d74cd0ab98f3e8c22'],
       ['rate-runtime-privilege-review.sql','d8bc1abc3b2aca7259b8006135658dec37a4b4015845c659985a926da36fce81'],
       ['donor-runtime-privilege-review.sql','0ef31e0aa26cbda526e76ed278cc3b404574bffaeb6e74eb117020c6ac81990a'],
+      ['financial-expiry-runtime-privilege-review.sql','cdd88dc914627ec24315f7abe3e991a745abc2abb79cc69ae269cb1f800fca02'],
       ['runtime-privilege-gate.sql','3717819663174bb2cf008944007777fd6d3453494e44a1337686d5fb02905668']
     ];
     for (const [name,digest] of reviewSql) {
@@ -122,7 +123,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
     const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
-    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,sqlExecuted:false};
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,sqlExecuted:false};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 module.exports={run};

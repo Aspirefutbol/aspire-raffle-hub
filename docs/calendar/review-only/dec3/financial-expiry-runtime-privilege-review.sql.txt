@@ -1,0 +1,219 @@
+-- REVIEW ONLY / NOT A MIGRATION. Never execute before independent exact-diff approval.
+-- Base 6d67421d62522d616bfc68909818726d9efcaba8; pilot overlay blob 612022263bdaaf0c67073fd1460d70e8477e7856.
+-- Pinned PR #19 paid and expiry source blobs 7c5df51ac3d3ea013dc833ec75764c7fee9d95ca
+-- and 62f5026f9d5981cfdc9afbfeb8e0995f92a54c53 respectively.
+-- Proposed closure for financial and expiry lanes only; no actual database writes.
+-- The two legacy transition functions become INVOKER (not an elevated definer
+-- escape hatch) owned by their respective constrained owner. Original bodies
+-- remain unchanged. Only scoped outer routines receive LOGIN EXECUTE.
+-- The expiry lane must see a binding/receipt matching either target reservation
+-- or target session, even if the binding itself has an unexpected scope.
+-- Restrict read policies to those references, not the binding provider marker.
+-- Financial binding read by pinned provider preserves known reversal detection;
+-- a known outside-pin reservation then fails the outer scope check.
+-- Requires independently confirmed dedicated synthetic database and provider.
+BEGIN;
+DO $financial_preflight$
+DECLARE n text; o oid; t oid; rel text;
+BEGIN
+ FOREACH n IN ARRAY ARRAY['calendar_test_financial_owner','calendar_test_financial_runtime'] LOOP
+  o:=to_regrole(n)::oid;
+  IF o IS NULL OR NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid=o
+    AND r.rolcanlogin=(n='calendar_test_financial_runtime') AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
+    OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=o OR m.roleid=o)
+    OR EXISTS (SELECT 1 FROM pg_database d WHERE d.datdba=o)
+    OR EXISTS (SELECT 1 FROM pg_namespace s WHERE s.nspowner=o)
+    OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relowner=o)
+  THEN RAISE EXCEPTION 'Unsafe financial identity'; END IF;
+ END LOOP;
+ FOREACH rel IN ARRAY ARRAY['calendar_private.reservations','calendar_private.reservation_days','calendar_private.reservation_events','calendar_private.checkout_intents','calendar_private.checkout_intent_sessions','calendar_private.scoped_test_payment_bindings','calendar_private.scoped_test_financial_receipts','calendar_private.stripe_test_payment_receipts'] LOOP
+  t:=to_regclass(rel)::oid;
+  IF t IS NULL OR NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid=t AND c.relkind IN ('r','p') AND c.relrowsecurity)
+  THEN RAISE EXCEPTION 'Missing financial RLS relation'; END IF;
+  FOREACH n IN ARRAY ARRAY['calendar_test_financial_owner','calendar_test_financial_runtime'] LOOP
+   IF has_table_privilege(n,t,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+     OR has_any_column_privilege(n,t,'SELECT,INSERT,UPDATE,REFERENCES')
+   THEN RAISE EXCEPTION 'Unexpected baseline financial relation ACL'; END IF;
+  END LOOP;
+ END LOOP;
+END
+$financial_preflight$;
+GRANT USAGE ON SCHEMA calendar_private TO calendar_test_financial_owner;
+GRANT USAGE ON SCHEMA calendar_private TO calendar_test_financial_runtime;
+GRANT SELECT ON calendar_private.reservations TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.reservations AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_financial_select_bound ON calendar_private.reservations AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (status,updated_at) ON calendar_private.reservations TO calendar_test_financial_owner;
+CREATE POLICY review_financial_update_allow ON calendar_private.reservations AS PERMISSIVE FOR UPDATE TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status IN ('CHECKOUT_PENDING','PAID')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='PAID');
+CREATE POLICY review_financial_update_bound ON calendar_private.reservations AS RESTRICTIVE FOR UPDATE TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status IN ('CHECKOUT_PENDING','PAID')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='PAID');
+GRANT SELECT ON calendar_private.reservation_days TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.reservation_days AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_financial_select_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (state) ON calendar_private.reservation_days TO calendar_test_financial_owner;
+CREATE POLICY review_financial_update_allow ON calendar_private.reservation_days AS PERMISSIVE FOR UPDATE TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state IN ('CHECKOUT_PENDING','PAID')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='PAID');
+CREATE POLICY review_financial_update_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR UPDATE TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state IN ('CHECKOUT_PENDING','PAID')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='PAID');
+GRANT SELECT ON calendar_private.reservation_events TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.reservation_events AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_financial_select_bound ON calendar_private.reservation_events AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids)));
+GRANT INSERT (reservation_id,organization_id,campaign_id,participant_id,event_type,multiplier,base_cents,additional_impact_cents,total_cents) ON calendar_private.reservation_events TO calendar_test_financial_owner;
+CREATE POLICY review_financial_insert_allow ON calendar_private.reservation_events AS PERMISSIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type='PAID');
+CREATE POLICY review_financial_insert_bound ON calendar_private.reservation_events AS RESTRICTIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type='PAID');
+GRANT SELECT ON calendar_private.checkout_intents TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.checkout_intents AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+CREATE POLICY review_financial_select_bound ON calendar_private.checkout_intents AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+GRANT SELECT ON calendar_private.checkout_intent_sessions TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.checkout_intent_sessions AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+CREATE POLICY review_financial_select_bound ON calendar_private.checkout_intent_sessions AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+GRANT SELECT ON calendar_private.scoped_test_payment_bindings TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.scoped_test_payment_bindings AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_payment_bindings.provider_scope));
+CREATE POLICY review_financial_select_bound ON calendar_private.scoped_test_payment_bindings AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_payment_bindings.provider_scope));
+GRANT INSERT (provider_scope,payment_intent_id,reservation_id,session_id,amount_cents) ON calendar_private.scoped_test_payment_bindings TO calendar_test_financial_owner;
+CREATE POLICY review_financial_insert_allow ON calendar_private.scoped_test_payment_bindings AS PERMISSIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_payment_bindings.provider_scope)) AND EXISTS (SELECT 1 FROM calendar_private.checkout_intents i JOIN calendar_private.checkout_intent_sessions s ON s.reservation_id=i.reservation_id WHERE i.reservation_id=scoped_test_payment_bindings.reservation_id AND i.provider_scope=scoped_test_payment_bindings.provider_scope AND i.amount_cents=scoped_test_payment_bindings.amount_cents AND s.session_id=scoped_test_payment_bindings.session_id));
+CREATE POLICY review_financial_insert_bound ON calendar_private.scoped_test_payment_bindings AS RESTRICTIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_payment_bindings.provider_scope)) AND EXISTS (SELECT 1 FROM calendar_private.checkout_intents i JOIN calendar_private.checkout_intent_sessions s ON s.reservation_id=i.reservation_id WHERE i.reservation_id=scoped_test_payment_bindings.reservation_id AND i.provider_scope=scoped_test_payment_bindings.provider_scope AND i.amount_cents=scoped_test_payment_bindings.amount_cents AND s.session_id=scoped_test_payment_bindings.session_id));
+GRANT SELECT ON calendar_private.scoped_test_financial_receipts TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.scoped_test_financial_receipts AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_financial_receipts.provider_scope));
+CREATE POLICY review_financial_select_bound ON calendar_private.scoped_test_financial_receipts AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_financial_receipts.provider_scope));
+GRANT INSERT (provider_scope,event_id,payment_intent_id,kind,fact,outcome) ON calendar_private.scoped_test_financial_receipts TO calendar_test_financial_owner;
+CREATE POLICY review_financial_insert_allow ON calendar_private.scoped_test_financial_receipts AS PERMISSIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_financial_receipts.provider_scope));
+CREATE POLICY review_financial_insert_bound ON calendar_private.scoped_test_financial_receipts AS RESTRICTIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.provider_scope=scoped_test_financial_receipts.provider_scope));
+GRANT SELECT ON calendar_private.stripe_test_payment_receipts TO calendar_test_financial_owner;
+CREATE POLICY review_financial_select_allow ON calendar_private.stripe_test_payment_receipts AS PERMISSIVE FOR SELECT TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id OR r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=stripe_test_payment_receipts.checkout_session_id)));
+CREATE POLICY review_financial_select_bound ON calendar_private.stripe_test_payment_receipts AS RESTRICTIVE FOR SELECT TO calendar_test_financial_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id OR r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=stripe_test_payment_receipts.checkout_session_id)));
+GRANT INSERT (stripe_event_id,reservation_id,checkout_session_id,amount_cents) ON calendar_private.stripe_test_payment_receipts TO calendar_test_financial_owner;
+CREATE POLICY review_financial_insert_allow ON calendar_private.stripe_test_payment_receipts AS PERMISSIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK (EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id AND r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id AND r.total_cents=stripe_test_payment_receipts.amount_cents AND r.status='PAID'));
+CREATE POLICY review_financial_insert_bound ON calendar_private.stripe_test_payment_receipts AS RESTRICTIVE FOR INSERT TO calendar_test_financial_owner WITH CHECK (EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id AND r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id AND r.total_cents=stripe_test_payment_receipts.amount_cents AND r.status='PAID'));
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_financial_owner;
+ALTER FUNCTION calendar_private.commit_scoped_test_financial(jsonb) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.commit_scoped_test_financial(jsonb) OWNER TO calendar_test_financial_owner;
+REVOKE ALL ON FUNCTION calendar_private.commit_scoped_test_financial(jsonb) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.commit_scoped_test_financial(jsonb) TO calendar_test_financial_runtime;
+ALTER FUNCTION calendar_private.confirm_test_checkout_paid(uuid,text,text,bigint) SECURITY INVOKER;
+ALTER FUNCTION calendar_private.confirm_test_checkout_paid(uuid,text,text,bigint) OWNER TO calendar_test_financial_owner;
+REVOKE ALL ON FUNCTION calendar_private.confirm_test_checkout_paid(uuid,text,text,bigint) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_financial_owner;
+DO $expiry_preflight$
+DECLARE n text; o oid; t oid; rel text;
+BEGIN
+ FOREACH n IN ARRAY ARRAY['calendar_test_expiry_owner','calendar_test_expiry_runtime'] LOOP
+  o:=to_regrole(n)::oid;
+  IF o IS NULL OR NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid=o
+    AND r.rolcanlogin=(n='calendar_test_expiry_runtime') AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
+    OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=o OR m.roleid=o)
+    OR EXISTS (SELECT 1 FROM pg_database d WHERE d.datdba=o)
+    OR EXISTS (SELECT 1 FROM pg_namespace s WHERE s.nspowner=o)
+    OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relowner=o)
+  THEN RAISE EXCEPTION 'Unsafe expiry identity'; END IF;
+ END LOOP;
+ FOREACH rel IN ARRAY ARRAY['public.campaigns','public.campaign_participants','calendar_private.reservations','calendar_private.reservation_days','calendar_private.reservation_events','calendar_private.checkout_intents','calendar_private.checkout_intent_sessions','calendar_private.scoped_test_payment_bindings','calendar_private.stripe_test_payment_receipts'] LOOP
+  t:=to_regclass(rel)::oid;
+  IF t IS NULL OR NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid=t AND c.relkind IN ('r','p') AND c.relrowsecurity)
+  THEN RAISE EXCEPTION 'Missing expiry RLS relation'; END IF;
+  FOREACH n IN ARRAY ARRAY['calendar_test_expiry_owner','calendar_test_expiry_runtime'] LOOP
+   IF has_table_privilege(n,t,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+     OR has_any_column_privilege(n,t,'SELECT,INSERT,UPDATE,REFERENCES')
+   THEN RAISE EXCEPTION 'Unexpected baseline expiry relation ACL'; END IF;
+  END LOOP;
+ END LOOP;
+END
+$expiry_preflight$;
+GRANT USAGE ON SCHEMA calendar_private,public TO calendar_test_expiry_owner;
+GRANT USAGE ON SCHEMA calendar_private TO calendar_test_expiry_runtime;
+GRANT SELECT (id,organization_id) ON public.campaigns TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON public.campaigns AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id));
+CREATE POLICY review_expiry_select_bound ON public.campaigns AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id));
+GRANT UPDATE (id) ON public.campaigns TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_update_allow ON public.campaigns AS PERMISSIVE FOR UPDATE TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id)) WITH CHECK (false);
+CREATE POLICY review_expiry_update_bound ON public.campaigns AS RESTRICTIVE FOR UPDATE TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id)) WITH CHECK (false);
+GRANT SELECT (id,organization_id,campaign_id) ON public.campaign_participants TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON public.campaign_participants AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids)));
+CREATE POLICY review_expiry_select_bound ON public.campaign_participants AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids)));
+GRANT UPDATE (id) ON public.campaign_participants TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_update_allow ON public.campaign_participants AS PERMISSIVE FOR UPDATE TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids))) WITH CHECK (false);
+CREATE POLICY review_expiry_update_bound ON public.campaign_participants AS RESTRICTIVE FOR UPDATE TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids))) WITH CHECK (false);
+GRANT SELECT ON calendar_private.reservations TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.reservations AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_expiry_select_bound ON calendar_private.reservations AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (status,updated_at) ON calendar_private.reservations TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_update_allow ON calendar_private.reservations AS PERMISSIVE FOR UPDATE TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status IN ('HELD','CHECKOUT_PENDING','EXPIRED')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='EXPIRED');
+CREATE POLICY review_expiry_update_bound ON calendar_private.reservations AS RESTRICTIVE FOR UPDATE TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status IN ('HELD','CHECKOUT_PENDING','EXPIRED')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='EXPIRED');
+GRANT SELECT ON calendar_private.reservation_days TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.reservation_days AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_expiry_select_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (state) ON calendar_private.reservation_days TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_update_allow ON calendar_private.reservation_days AS PERMISSIVE FOR UPDATE TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state IN ('HELD','CHECKOUT_PENDING','RELEASED')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='RELEASED');
+CREATE POLICY review_expiry_update_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR UPDATE TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state IN ('HELD','CHECKOUT_PENDING','RELEASED')) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='RELEASED');
+GRANT SELECT ON calendar_private.reservation_events TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.reservation_events AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_expiry_select_bound ON calendar_private.reservation_events AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids)));
+GRANT INSERT (reservation_id,organization_id,campaign_id,participant_id,event_type,multiplier,base_cents,additional_impact_cents,total_cents) ON calendar_private.reservation_events TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_insert_allow ON calendar_private.reservation_events AS PERMISSIVE FOR INSERT TO calendar_test_expiry_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type='EXPIRED');
+CREATE POLICY review_expiry_insert_bound ON calendar_private.reservation_events AS RESTRICTIVE FOR INSERT TO calendar_test_expiry_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type='EXPIRED');
+GRANT SELECT ON calendar_private.checkout_intents TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.checkout_intents AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+CREATE POLICY review_expiry_select_bound ON calendar_private.checkout_intents AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+GRANT SELECT ON calendar_private.checkout_intent_sessions TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.checkout_intent_sessions AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+CREATE POLICY review_expiry_select_bound ON calendar_private.checkout_intent_sessions AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+GRANT SELECT (reservation_id,session_id) ON calendar_private.scoped_test_payment_bindings TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.scoped_test_payment_bindings AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=scoped_test_payment_bindings.reservation_id OR r.checkout_session_id=scoped_test_payment_bindings.session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=scoped_test_payment_bindings.session_id)));
+CREATE POLICY review_expiry_select_bound ON calendar_private.scoped_test_payment_bindings AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=scoped_test_payment_bindings.reservation_id OR r.checkout_session_id=scoped_test_payment_bindings.session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=scoped_test_payment_bindings.session_id)));
+GRANT SELECT (reservation_id,checkout_session_id) ON calendar_private.stripe_test_payment_receipts TO calendar_test_expiry_owner;
+CREATE POLICY review_expiry_select_allow ON calendar_private.stripe_test_payment_receipts AS PERMISSIVE FOR SELECT TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id OR r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=stripe_test_payment_receipts.checkout_session_id)));
+CREATE POLICY review_expiry_select_bound ON calendar_private.stripe_test_payment_receipts AS RESTRICTIVE FOR SELECT TO calendar_test_expiry_owner USING ((EXISTS (SELECT 1 FROM calendar_private.reservations r WHERE r.id=stripe_test_payment_receipts.reservation_id OR r.checkout_session_id=stripe_test_payment_receipts.checkout_session_id) OR EXISTS (SELECT 1 FROM calendar_private.checkout_intent_sessions s WHERE s.session_id=stripe_test_payment_receipts.checkout_session_id)));
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_expiry_owner;
+ALTER FUNCTION calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text) OWNER TO calendar_test_expiry_owner;
+REVOKE ALL ON FUNCTION calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text) TO calendar_test_expiry_runtime;
+ALTER FUNCTION calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text) OWNER TO calendar_test_expiry_owner;
+REVOKE ALL ON FUNCTION calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.reconcile_attached_expiry(uuid,text,bigint,bigint,text) TO calendar_test_expiry_runtime;
+ALTER FUNCTION calendar_private.select_scoped_test_expiry_page(uuid,uuid[],text,uuid) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.select_scoped_test_expiry_page(uuid,uuid[],text,uuid) OWNER TO calendar_test_expiry_owner;
+REVOKE ALL ON FUNCTION calendar_private.select_scoped_test_expiry_page(uuid,uuid[],text,uuid) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.select_scoped_test_expiry_page(uuid,uuid[],text,uuid) TO calendar_test_expiry_runtime;
+ALTER FUNCTION calendar_private.expire_test_checkout(uuid,text,timestamptz) SECURITY INVOKER;
+ALTER FUNCTION calendar_private.expire_test_checkout(uuid,text,timestamptz) OWNER TO calendar_test_expiry_owner;
+REVOKE ALL ON FUNCTION calendar_private.expire_test_checkout(uuid,text,timestamptz) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime,calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_expiry_owner;
+-- IMPORTANT: SELECT FOR UPDATE also uses the UPDATE policy; include the PAID,
+-- EXPIRED replay states in USING while WITH CHECK still permits only the
+-- intended terminal state. Without this, idempotent replays can disappear.
+-- The outer routines still control state transitions; RLS does not compare OLD
+-- to NEW. The expiry owner must lock PAID rows to reject them deterministically:
+-- the SELECT path may hide rows from a lock under UPDATE RLS; this fails closed.
+-- Review the precise replay and lock semantics on actual approved PostgreSQL.
+-- Inner functions cannot be reachable from any external runtime role or other
+-- non-authorized owner. Check effective ACLs, not merely these REVOKE clauses.
+DO $inner_gate$
+DECLARE rec record; f oid; r record;
+BEGIN
+ FOR rec IN SELECT * FROM (VALUES
+ ('calendar_private.confirm_test_checkout_paid(uuid,text,text,bigint)','calendar_test_financial_owner'),
+ ('calendar_private.expire_test_checkout(uuid,text,timestamptz)','calendar_test_expiry_owner')
+ ) v(sig,owner_name) LOOP
+  f:=to_regprocedure(rec.sig)::oid;
+  IF f IS NULL OR NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid=f AND
+     p.proowner=to_regrole(rec.owner_name)::oid AND NOT p.prosecdef AND
+     coalesce('search_path=""'=ANY(p.proconfig),false))
+   THEN RAISE EXCEPTION 'Unsafe inner transition identity'; END IF;
+  FOR r IN SELECT rolname,oid FROM pg_roles WHERE rolname IN
+   ('anon','authenticated','service_role','calendar_test_donor_runtime',
+    'calendar_test_rate_runtime','calendar_test_financial_runtime','calendar_test_expiry_runtime',
+    'calendar_test_donor_owner','calendar_test_rate_owner','calendar_test_financial_owner','calendar_test_expiry_owner')
+  LOOP
+   IF has_function_privilege(r.oid,f,'EXECUTE') IS DISTINCT FROM (r.rolname=rec.owner_name)
+   THEN RAISE EXCEPTION 'Unexpected inner transition execution'; END IF;
+  END LOOP;
+ END LOOP;
+END
+$inner_gate$;
+-- Required after approval: exact catalog owner ACL/policy review, no direct
+-- runtime grants, actual driver and RLS tests, paid/expiry replay, collision
+-- with conflicting session/reference, reversal-before-completion quarantine,
+-- no cross-pin settlement, concurrent completion/expiry; test managed owner
+-- transfer, constraints, trigger dependencies and search paths. No live data.
+ROLLBACK;
