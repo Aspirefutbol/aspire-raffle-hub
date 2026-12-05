@@ -5,6 +5,8 @@
 -- this proposal MUST precede the separately reviewed owner/definer conversion,
 -- because replacement declarations preserve the original security mode.
 -- Empty pin is intentional, denies all; no seed, runtime grants or real identifiers.
+-- Prerequisite: provision all eight dedicated runtime/owner identities first.
+-- Pin-only owner grants below do not convert donor or expiry routine ownership.
 -- Approval must specify exact org, campaign, four participants, TEST provider
 -- scope, owner grants/RLS, pin immutability and lifecycle; runtime never writes pin.
 BEGIN;
@@ -54,9 +56,89 @@ end; $$;
 revoke all on function calendar_private.assert_review_pilot_participant(uuid,uuid,uuid),
  calendar_private.assert_review_pilot_provider(text),
  calendar_private.assert_review_pilot_set(uuid,uuid[],text) from public,anon,authenticated,service_role;
--- No EXECUTE for runtime logins. Final owner-side privileges must grant only
--- SELECT on pin + applicable SELECT RLS policy and EXECUTE on necessary guard
--- to the dedicated routine definer(s), with no mutation or truncate authority.
+-- Pin-only owner privileges; role names from runtime-privilege-gate.sql.txt.
+-- All other definer dependencies and ownership conversion remain separate.
+DO $pin_preflight$
+DECLARE n text; o oid;
+BEGIN
+  FOREACH n IN ARRAY ARRAY['calendar_test_donor_owner','calendar_test_financial_owner','calendar_test_expiry_owner'] LOOP
+    o:=to_regrole(n)::oid;
+    IF o IS NULL OR NOT EXISTS (
+      SELECT 1 FROM pg_roles r WHERE r.oid=o AND NOT r.rolcanlogin
+        AND NOT r.rolsuper AND NOT r.rolbypassrls AND NOT r.rolcreaterole
+        AND NOT r.rolcreatedb AND NOT r.rolreplication
+    ) OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=o OR m.roleid=o)
+    OR EXISTS (SELECT 1 FROM pg_database d WHERE d.datdba=o)
+    OR EXISTS (SELECT 1 FROM pg_namespace ns WHERE ns.nspowner=o)
+    THEN RAISE EXCEPTION 'Unexpected pilot pin owner identity'; END IF;
+  END LOOP;
+END
+$pin_preflight$;
+GRANT SELECT ON calendar_private.review_pilot_pin TO
+ calendar_test_donor_owner,calendar_test_financial_owner,calendar_test_expiry_owner;
+CREATE POLICY review_pilot_pin_definer_read ON calendar_private.review_pilot_pin
+ FOR SELECT TO calendar_test_donor_owner,calendar_test_financial_owner,calendar_test_expiry_owner
+ USING (singleton);
+GRANT EXECUTE ON FUNCTION calendar_private.assert_review_pilot_participant(uuid,uuid,uuid),
+ calendar_private.assert_review_pilot_provider(text)
+ TO calendar_test_donor_owner,calendar_test_financial_owner,calendar_test_expiry_owner;
+GRANT EXECUTE ON FUNCTION calendar_private.assert_review_pilot_set(uuid,uuid[],text)
+ TO calendar_test_expiry_owner;
+
+-- Effective privileges, not just explicit ACL entries; repeat this gate
+-- after final definer conversion and before approved pin seeding.
+DO $pin_postflight$
+DECLARE
+  t oid := to_regclass('calendar_private.review_pilot_pin')::oid;
+  f oid;
+  i record;
+  expected_execute boolean;
+BEGIN
+  FOR i IN SELECT * FROM (VALUES
+    ('calendar_test_donor_owner',true,false),
+    ('calendar_test_financial_owner',true,false),
+    ('calendar_test_expiry_owner',true,true),
+    ('calendar_test_rate_owner',false,false),
+    ('calendar_test_donor_runtime',false,false),
+    ('calendar_test_financial_runtime',false,false),
+    ('calendar_test_expiry_runtime',false,false),
+    ('calendar_test_rate_runtime',false,false),
+    ('anon',false,false),('authenticated',false,false),('service_role',false,false)
+  ) v(role_name,read_pin,execute_set) LOOP
+    IF to_regrole(i.role_name) IS NULL THEN RAISE EXCEPTION 'Missing pilot pin identity'; END IF;
+    IF has_table_privilege(i.role_name,t,'SELECT') IS DISTINCT FROM i.read_pin
+       OR has_any_column_privilege(i.role_name,t,'SELECT') IS DISTINCT FROM i.read_pin
+       OR has_table_privilege(i.role_name,t,'SELECT WITH GRANT OPTION')
+       OR has_any_column_privilege(i.role_name,t,'SELECT WITH GRANT OPTION')
+       OR has_table_privilege(i.role_name,t,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+       OR has_any_column_privilege(i.role_name,t,'INSERT,UPDATE,REFERENCES')
+    THEN RAISE EXCEPTION 'Unexpected pilot pin relation privilege'; END IF;
+    FOR f IN SELECT to_regprocedure(sig)::oid FROM (VALUES
+       ('calendar_private.assert_review_pilot_participant(uuid,uuid,uuid)'),
+       ('calendar_private.assert_review_pilot_provider(text)'),
+       ('calendar_private.assert_review_pilot_set(uuid,uuid[],text)')
+    ) x(sig) LOOP
+      IF f IS NULL THEN RAISE EXCEPTION 'Missing pilot pin guard'; END IF;
+      expected_execute:=CASE WHEN f=to_regprocedure('calendar_private.assert_review_pilot_set(uuid,uuid[],text)')::oid
+                              THEN i.execute_set ELSE i.read_pin END;
+      IF has_function_privilege(i.role_name,f,'EXECUTE') IS DISTINCT FROM expected_execute
+         OR has_function_privilege(i.role_name,f,'EXECUTE WITH GRANT OPTION')
+      THEN RAISE EXCEPTION 'Unexpected pilot pin guard privilege'; END IF;
+    END LOOP;
+  END LOOP;
+  IF EXISTS(SELECT 1 FROM pg_class c CROSS JOIN LATERAL
+       aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+       WHERE c.oid=t AND a.grantee=0)
+    OR EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL
+       aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+       WHERE p.oid IN (
+         to_regprocedure('calendar_private.assert_review_pilot_participant(uuid,uuid,uuid)')::oid,
+         to_regprocedure('calendar_private.assert_review_pilot_provider(text)')::oid,
+         to_regprocedure('calendar_private.assert_review_pilot_set(uuid,uuid[],text)')::oid
+       ) AND a.grantee=0)
+    THEN RAISE EXCEPTION 'Unexpected PUBLIC pilot pin privilege'; END IF;
+END
+$pin_postflight$;
 -- Independently verify the four pinned IDs are distinct real synthetic
 -- participant rows for the pinned organization/campaign before seeding.
 -- Database and runtime pin must match; no request-provided pin.
@@ -588,6 +670,10 @@ begin
    and i.participant_id=r.participant_id
   join calendar_private.checkout_intent_sessions s on s.reservation_id=r.id
   where r.campaign_id=p_campaign and r.participant_id=any(p_participants)
+   and exists (select 1 from calendar_private.review_pilot_pin pin
+     where pin.singleton and pin.organization_id=r.organization_id
+       and pin.campaign_id=r.campaign_id and r.participant_id=any(pin.participant_ids)
+       and pin.provider_scope=p_scope)
    and i.provider_scope=p_scope and i.amount_cents=r.total_cents
    and i.expiry_epoch=extract(epoch from r.expires_at)
    and r.expires_at<=clock_timestamp()
@@ -606,7 +692,8 @@ end; $$;
 -- empty pin, mismatched org/campaign, fifth participant, duplicate or NULL
 -- participant IDs, substitute provider marker, completed/replayed outside pin,
 -- known reversal outside pin, unknown reversal in pin (quarantine only),
--- selector with wrong four-person set, direct expiry outside pin.
+-- selector with wrong four-person set, mismatched organization on selector rows,
+-- direct expiry outside pin. Repeat effective pin ACL gate after final definer conversion.
 -- Include real role negative tests: no direct guard or pin access, no seed,
 -- UPDATE/DELETE/TRUNCATE of pin by any runtime or definer; assert state remains
 -- unchanged on each rejected request. Verify exact synthetic row identity
