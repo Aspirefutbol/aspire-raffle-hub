@@ -167,11 +167,15 @@ test('pinned TEST entrypoint rejects site, database, provider and transport drif
   async connect(){assert.fail('no database access in entrypoint construction');}
   async end(){ended.push(true);}
  }
- const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo'};
+ const expiryPilot={campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))};
+ const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot};
  const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:{...config.providerScope}};
  const mount=(p=pin,e=endpoint,i=provider,id=site)=>createReviewPinnedCalendarEntrypoint(Pg,p,e,i,secret,id,key);
  for(const bad of [{...pin,mode:'production'},{...pin,siteId:'other'},{...pin,siteOrigin:'https://other.example'},{...pin,databaseHost:'other.example'},{...pin,databaseName:'other'},{...pin,accountId:'acct_other'},{...pin,markerPriceId:'price_other'}]){
   await assert.rejects(mount(bad),{message:'TEST calendar composition unavailable.'});
+ }
+ for(const bad of [undefined,{...expiryPilot,campaignId:'other'},{...expiryPilot,participantIds:[]},{...expiryPilot,participantIds:[...Array(4)].map(()=>expiryPilot.participantIds[0])},{...expiryPilot,participantIds:[...expiryPilot.participantIds.slice(0,3),'other']}]) {
+  await assert.rejects(mount({...pin,expiryPilot:bad}),{message:'TEST calendar composition unavailable.'});
  }
  await assert.rejects(mount(pin,{...endpoint,host:'other.example'}));
  await assert.rejects(mount(pin,endpoint,{...provider,request:config.request}));
@@ -185,4 +189,38 @@ test('pinned TEST entrypoint rejects site, database, provider and transport drif
   assert.equal((await c.handle(new Request('https://other.example'+reserve,{method:'POST'}),ctx)).status,404);
  }finally{await c.close();}
  assert.equal(ended.length,4);
+});
+
+test('pinned scheduler cannot substitute another campaign or mutate the reviewed participant scope',async()=>{
+ const calls=[];
+ class Pg {
+  constructor(o){this.o=o;}
+  on(){}
+  async end(){}
+  async connect(){
+   const o=this.o;
+   assert.equal(o.user,'calendar_test_expiry_runtime');
+   return {async query(q,args){
+    if(q.startsWith('select current_user'))return {command:'SELECT',rows:[{active_role:o.user,login_role:o.user,db:o.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false}]};
+    if(q==='BEGIN ISOLATION LEVEL READ COMMITTED')return {command:'BEGIN',rows:[]};
+    if(q==='COMMIT')return {command:'COMMIT',rows:[]};
+    if(q.startsWith('select calendar_private.select_scoped_test_expiry_page')){calls.push(args);return {command:'SELECT',rows:[{value:[]}]};}
+    assert.fail('unexpected SQL');
+   },release(){}};
+  }
+ }
+ const campaignId='00000000-0000-4000-8000-000000000010',participantIds=[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'));
+ const expected=[...participantIds];
+ const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId,participantIds}};
+ const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:{...config.providerScope}};
+ const c=await createReviewPinnedCalendarEntrypoint(Pg,pin,endpoint,provider,secret,site,key);
+ try{
+  pin.expiryPilot.campaignId='00000000-0000-4000-8000-000000000099';
+  participantIds[0]=pin.expiryPilot.campaignId;
+  // Even JS callers supplying an extra argument cannot change the bound scope.
+  const worker=c.createExpiryWorker({campaignId:pin.expiryPilot.campaignId,participantIds});
+  assert.deepEqual(await worker.runPage(),{selected:0,reconciled:0,quarantined:0,wrapped:true});
+  assert.deepEqual(calls,[[campaignId,expected,'test:acct_demo:price_demo',null]]);
+  assert.throws(()=>c.createExpiryWorker());
+ }finally{await c.close();}
 });

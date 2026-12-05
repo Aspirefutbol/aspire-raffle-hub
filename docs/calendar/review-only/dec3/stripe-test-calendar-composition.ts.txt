@@ -153,6 +153,8 @@ export function createReviewPgFactory(Pool:PgConstructor):Factory {
 export type ReviewDeploymentPin=Readonly<{
  mode:'isolated-test';siteId:string;siteOrigin:string;databaseHost:string;
  databaseName:string;accountId:string;markerPriceId:string;
+ // Synthetic campaign and four participants selected independently of runtime input.
+ expiryPilot:Readonly<{campaignId:string;participantIds:readonly string[]}>;
 }>;
 export async function createReviewPinnedCalendarEntrypoint(
  Pool:PgConstructor,pin:ReviewDeploymentPin,endpoint:Endpoint,
@@ -168,8 +170,20 @@ export async function createReviewPinnedCalendarEntrypoint(
     pin.markerPriceId!==input.providerScope?.markerPriceId||input.request!==undefined||
     typeof pin.databaseHost!=='string'||typeof pin.databaseName!=='string'||
     typeof pin.accountId!=='string'||typeof pin.markerPriceId!=='string')throw unavailable();
- return createReviewCalendarComposition(createReviewPgFactory(Pool),{...endpoint},
+ // A syntactically valid but unrelated four-player campaign must not be
+ // selectable by the scheduler. Bind it to the independently reviewed pin.
+ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+ const campaign=pin.expiryPilot?.campaignId,ids=pin.expiryPilot?.participantIds;
+ if(typeof campaign!=='string'||!uuid.test(campaign)||!Array.isArray(ids)||
+    ids.length!==4||new Set(ids).size!==4||ids.some(id=>typeof id!=='string'||!uuid.test(id)))throw unavailable();
+ const pilot=Object.freeze({campaignId:campaign,participantIds:Object.freeze([...ids])});
+ const runtime=await createReviewCalendarComposition(createReviewPgFactory(Pool),{...endpoint},
   {secretKey:input.secretKey,siteOrigin:pin.siteOrigin,
    providerScope:{accountId:pin.accountId,markerPriceId:pin.markerPriceId}},
   webhookSecret,pin.siteId,new Uint8Array(rateKey));
+ return {
+  handle:runtime.handle,close:runtime.close,
+  // No scheduler-supplied campaign or participant parameters cross this boundary.
+  createExpiryWorker:()=>runtime.createExpiryWorker(pilot)
+ };
 }
