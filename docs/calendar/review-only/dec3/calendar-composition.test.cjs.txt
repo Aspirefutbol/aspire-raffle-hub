@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFactory}=require('./compiled/stripe-test-calendar-composition');
+const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFactory,createReviewProviderTransport}=require('./compiled/stripe-test-calendar-composition');
 const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example',ctx={site:{id:site},ip:'192.0.2.1'};
 const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
 const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
@@ -124,4 +124,37 @@ test('unified shutdown drains a single internal expiry worker before ending pool
  }finally{unblock();await page;await closing;}
  assert.equal(f.ended.length,4);
  await assert.rejects(worker.runPage());
+});
+
+test('provider transport preserves request options and cancellation and prohibits redirects',async()=>{
+ const caller=new AbortController(),seen=[];
+ const transport=createReviewProviderTransport(async(input,init)=>{
+  seen.push([input,init]);return new Response('{}');
+ });
+ const request=new Request('https://synthetic.example/provider',{signal:caller.signal});
+ assert.equal((await transport(request,{method:'POST',headers:{'idempotency-key':'synthetic-intent'},redirect:'follow'})).status,200);
+ assert.equal(seen[0][0],request);
+ assert.equal(seen[0][1].method,'POST');
+ assert.equal(seen[0][1].headers['idempotency-key'],'synthetic-intent');
+ assert.equal(seen[0][1].redirect,'error');
+ caller.abort();
+ assert.equal(seen[0][1].signal.aborted,true);
+ await assert.rejects(transport(request));
+ assert.equal(seen.length,1);
+ assert.throws(()=>createReviewProviderTransport(()=>{},8001));
+});
+test('provider deadline aborts a pending synthetic call without retry',async()=>{
+ let calls=0;
+ const transport=createReviewProviderTransport(async(_input,init)=>{
+  calls++;
+  return new Promise((resolve,reject)=>{
+   init.signal.addEventListener('abort',()=>reject(init.signal.reason),{once:true});
+  });
+ },20);
+ // AbortSignal.timeout uses an unref'd timer; keep this offline test alive.
+ const keepalive=setTimeout(()=>{},1000);
+ try{
+  await assert.rejects(transport('https://synthetic.example/provider'),{name:'TimeoutError'});
+  assert.equal(calls,1);
+ }finally{clearTimeout(keepalive);}
 });

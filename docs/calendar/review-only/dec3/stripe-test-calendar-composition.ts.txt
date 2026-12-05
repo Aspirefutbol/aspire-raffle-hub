@@ -13,6 +13,19 @@ type Endpoint=Parameters<typeof createReviewNetlifyDonorMount>[1]&Parameters<typ
 export const proposedFinancialPath='/api/calendar/test/financial-webhook';
 const unavailable=()=>Error('TEST calendar composition unavailable.');
 const reply=(status:number)=>new Response(null,{status,headers:{'cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});
+// Bound each provider transport request without retrying or interpreting
+// a timeout as proof that Stripe did not create/settle a payment. The native
+// fetch abort signal also remains attached while its response body is read.
+export function createReviewProviderTransport(request:typeof fetch,timeoutMs=8000):typeof fetch {
+ if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>8000)throw unavailable();
+ return async(input,init)=>{
+  const deadline=AbortSignal.timeout(timeoutMs);
+  const caller=init?.signal??(input instanceof Request?input.signal:undefined);
+  const signal=caller?AbortSignal.any([caller,deadline]):deadline;
+  signal.throwIfAborted();
+  return request(input,{...init,redirect:'error',signal});
+ };
+}
 export async function createReviewCalendarComposition(factory:Factory,endpoint:Endpoint,input:AccountBoundStripeTestConfig,webhookSecret:string,siteId:string,rateKey:Uint8Array){
  const e={...endpoint};
  const passwords=[e.donorPassword,e.ratePassword,e.financialPassword,e.expiryPassword];
@@ -25,7 +38,7 @@ export async function createReviewCalendarComposition(factory:Factory,endpoint:E
  !(rateKey instanceof Uint8Array)||rateKey.length!==32||rateKey.every(b=>b===0))throw unavailable();
  const origin=new URL(input.siteOrigin);
  if(origin.protocol!=='https:'||origin.origin!==input.siteOrigin)throw unavailable();
- const config:AccountBoundStripeTestConfig=Object.freeze({secretKey:input.secretKey,siteOrigin:input.siteOrigin,request:input.request??fetch,providerScope:Object.freeze({accountId,markerPriceId})});
+ const config:AccountBoundStripeTestConfig=Object.freeze({secretKey:input.secretKey,siteOrigin:input.siteOrigin,request:createReviewProviderTransport(input.request??fetch),providerScope:Object.freeze({accountId,markerPriceId})});
  const pools=new Set<ManagedPool>();
  const guarded:DonorFactory=o=>{
   if(o.max!==2||pools.size>=4)throw unavailable();
