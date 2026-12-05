@@ -90,3 +90,38 @@ test('pg bridge rejects multiple results and discards idle-error pools',async()=
  await assert.rejects(p.connect(),{message:'TEST calendar composition unavailable.'});
  assert.equal(connects,1);await p.end();
 });
+
+test('unified shutdown drains a single internal expiry worker before ending pools',async()=>{
+ const f=fixture();
+ const pilot={campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))};
+ let unblock,entered;
+ const started=new Promise(resolve=>{entered=resolve;});
+ const pending=new Promise(resolve=>{unblock=resolve;});
+ const factory=o=>{
+  const pool=f.factory(o);
+  if(o.user!=='calendar_test_expiry_runtime')return pool;
+  return {...pool,async connect(){
+   const client=await pool.connect();
+   return {...client,async query(q,args){
+    if(q.startsWith('select current_user'))return client.query(q,args);
+    if(q.startsWith('select calendar_private.select_scoped_test_expiry_page')){entered();await pending;return {rows:[{value:[]}]};}
+    if(q==='BEGIN ISOLATION LEVEL READ COMMITTED'||q==='COMMIT'||q==='ROLLBACK')return {rows:[]};
+    assert.fail('unexpected expiry SQL');
+   }};
+  }};
+ };
+ const c=await createReviewCalendarComposition(factory,endpoint,config,secret,site,key);
+ assert.throws(()=>c.createExpiryWorker({...pilot,participantIds:[]}));
+ const worker=c.createExpiryWorker(pilot);
+ assert.throws(()=>c.createExpiryWorker(pilot));
+ const page=worker.runPage();
+ await started;
+ const closing=c.close();
+ try{
+  await assert.rejects(worker.runPage());
+  assert.throws(()=>c.createExpiryWorker(pilot));
+  assert.equal(f.ended.length,0);
+ }finally{unblock();await page;await closing;}
+ assert.equal(f.ended.length,4);
+ await assert.rejects(worker.runPage());
+});

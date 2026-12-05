@@ -5,7 +5,7 @@ import type {AccountBoundStripeTestConfig} from './stripe-test-provider-scope';
 
 // REVIEW ONLY: unified native-function composition proposal, not a mounted
 // function, scheduler or actual PostgreSQL driver. No ambient credentials.
-// The expiry pool is constructed but no HTTP or worker selector is exposed.
+// Expiry is an internal, single-worker capability; never an HTTP route.
 type DonorFactory=Parameters<typeof createReviewNetlifyDonorMount>[0];
 type ManagedPool=ReturnType<DonorFactory>&{end():Promise<void>};
 type Factory=(options:Parameters<DonorFactory>[0])=>ManagedPool;
@@ -42,7 +42,11 @@ export async function createReviewCalendarComposition(factory:Factory,endpoint:E
   const settlement=createReviewSettlementComposition(guarded,e,config,webhookSecret);
   if(pools.size!==4)throw unavailable();
   let stopping=false,shutdown:Promise<void>|undefined;
-  const inflight=new Set<Promise<Response>>();
+  const inflight=new Set<Promise<unknown>>();
+  const track=<T>(p:Promise<T>):Promise<T>=>{
+   inflight.add(p);void p.then(()=>inflight.delete(p),()=>inflight.delete(p));return p;
+  };
+  let expiryWorkerCreated=false;
   const dispatch=async(request:Request,context:PlatformContext|undefined)=>{
    try{
     if(context?.site?.id!==siteId)return reply(503);
@@ -57,12 +61,18 @@ export async function createReviewCalendarComposition(factory:Factory,endpoint:E
   };
   return {
    // Internal worker capability, never mounted on dispatch.
-   createExpiryWorker:settlement.createExpiryWorker,
+   createExpiryWorker(pilot:Parameters<typeof settlement.createExpiryWorker>[0]){
+    if(stopping||expiryWorkerCreated)throw unavailable();
+    const worker=settlement.createExpiryWorker(pilot);
+    expiryWorkerCreated=true;
+    return {runPage(){
+     if(stopping)return Promise.reject(unavailable());
+     return track(worker.runPage());
+    }};
+   },
    handle(request:Request,context:PlatformContext|undefined):Promise<Response>{
     if(stopping)return Promise.resolve(reply(503));
-    const p=dispatch(request,context);inflight.add(p);
-    void p.then(()=>inflight.delete(p),()=>inflight.delete(p));
-    return p;
+    return track(dispatch(request,context));
    },
    close():Promise<void>{
     if(!shutdown){stopping=true;shutdown=(async()=>{await Promise.allSettled([...inflight]);await endAll();})();}
