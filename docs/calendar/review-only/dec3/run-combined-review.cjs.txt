@@ -183,8 +183,18 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const child = args => cp.spawnSync(process.execPath,args,{cwd:temp,env,stdio:'inherit',timeout:120000});
     const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
+    // Compile the actual exported TSX against the repository-pinned React
+    // declarations, without loading React, building Next or mounting a route.
+    let reactViewTypechecked=false;
+    if(expected===EXPECTED){
+      const view='candidate/components/calendar/aspire-south-test-calendar.tsx';
+      if(!entries.some(e=>e[0]===view)||!fs.existsSync(path.join(types,'react','index.d.ts')))throw Error('Missing exact React view or real @types/react declarations');
+      const viewCompile=child([tsc,'--strict','--noEmit','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node,react','--typeRoots',types,'--baseUrl',path.dirname(types),'--jsx','react-jsx',view,...sources]);
+      if(viewCompile.error||viewCompile.status!==0)return {status:'REACT_TYPECHECK_FAILED',sources:sources.length,tests:tests.length,reactViewTypechecked:false,sqlExecuted:false};
+      reactViewTypechecked=true;
+    }
     const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
-    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,reviewExportVerified,reviewEntryCount:entries.length,sqlExecuted:false};
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,reviewExportVerified,reviewEntryCount:entries.length,reactViewTypechecked,sqlExecuted:false};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 module.exports={run,exportReview};
