@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {createReviewNetlifyDonorMount,donorMountPaths} from './stripe-test-donor-pool-mount';
 import {createReviewSettlementComposition} from './stripe-test-settlement-pool';
 import type {PlatformContext} from './stripe-test-netlify-donor-adapter';
@@ -152,7 +153,7 @@ export function createReviewPgFactory(Pool:PgConstructor):Factory {
  */
 export type ReviewDeploymentPin=Readonly<{
  mode:'isolated-test';siteId:string;siteOrigin:string;databaseHost:string;
- databaseName:string;accountId:string;markerPriceId:string;
+ databaseName:string;databaseCaSha256:string;accountId:string;markerPriceId:string;
  // Synthetic campaign and four participants selected independently of runtime input.
  expiryPilot:Readonly<{campaignId:string;participantIds:readonly string[]}>;
 }>;
@@ -162,11 +163,15 @@ export async function createReviewPinnedCalendarEntrypoint(
 ){
  // Fail before constructing any pools. In a real entrypoint the reviewed
  // pins must be independent of environment-provided connection parameters.
+ // Bind the exact reviewed TLS trust bundle, not merely a matching hostname.
  // Disallow a custom provider fetch in this entrypoint; test injection
  // belongs exclusively in the lower-level offline composition.
  if(!pin||pin.mode!=='isolated-test'||pin.siteId!==siteId||
     pin.siteOrigin!==input.siteOrigin||pin.databaseHost!==endpoint.host||
-    pin.databaseName!==endpoint.database||pin.accountId!==input.providerScope?.accountId||
+    pin.databaseName!==endpoint.database||typeof endpoint.ca!=='string'||
+    typeof pin.databaseCaSha256!=='string'||!/^[0-9a-f]{64}$/.test(pin.databaseCaSha256)||
+    createHash('sha256').update(endpoint.ca,'utf8').digest('hex')!==pin.databaseCaSha256||
+    pin.accountId!==input.providerScope?.accountId||
     pin.markerPriceId!==input.providerScope?.markerPriceId||input.request!==undefined||
     typeof pin.databaseHost!=='string'||typeof pin.databaseName!=='string'||
     typeof pin.accountId!=='string'||typeof pin.markerPriceId!=='string')throw unavailable();

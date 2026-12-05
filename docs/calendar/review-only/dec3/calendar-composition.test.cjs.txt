@@ -4,6 +4,7 @@ const {createReviewCalendarComposition,proposedFinancialPath,createReviewPgFacto
 const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example',ctx={site:{id:site},ip:'192.0.2.1'};
 const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
 const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
+const caSha256=require('node:crypto').createHash('sha256').update(endpoint.ca,'utf8').digest('hex');
 const key=Buffer.alloc(32,17),secret='whsec_synthetic',rate='select calendar_private.admit_donor_rate_review($1::text,$2::text,$3::text) as admitted';
 function fixture(){
  const options=[],queries=[],ended=[];
@@ -168,7 +169,7 @@ test('pinned TEST entrypoint rejects site, database, provider and transport drif
   async end(){ended.push(true);}
  }
  const expiryPilot={campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))};
- const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot};
+ const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot};
  const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:{...config.providerScope}};
  const mount=(p=pin,e=endpoint,i=provider,id=site)=>createReviewPinnedCalendarEntrypoint(Pg,p,e,i,secret,id,key);
  for(const bad of [{...pin,mode:'production'},{...pin,siteId:'other'},{...pin,siteOrigin:'https://other.example'},{...pin,databaseHost:'other.example'},{...pin,databaseName:'other'},{...pin,accountId:'acct_other'},{...pin,markerPriceId:'price_other'}]){
@@ -178,13 +179,19 @@ test('pinned TEST entrypoint rejects site, database, provider and transport drif
   await assert.rejects(mount({...pin,expiryPilot:bad}),{message:'TEST calendar composition unavailable.'});
  }
  await assert.rejects(mount(pin,{...endpoint,host:'other.example'}));
+ for(const ca of [endpoint.ca+'\n', '-----BEGIN CERTIFICATE-----\nsubstituted', undefined]){
+  await assert.rejects(mount(pin,{...endpoint,ca}),{message:'TEST calendar composition unavailable.'});
+ }
+ for(const databaseCaSha256 of [undefined,'0'.repeat(64),caSha256.toUpperCase()]){
+  await assert.rejects(mount({...pin,databaseCaSha256}),{message:'TEST calendar composition unavailable.'});
+ }
  await assert.rejects(mount(pin,endpoint,{...provider,request:config.request}));
  await assert.rejects(mount(pin,endpoint,{...provider,providerScope:{...provider.providerScope,accountId:'acct_other'}}));
  assert.equal(options.length,0);
  const c=await mount();
  try{
   assert.equal(options.length,4);
-  assert.ok(options.every(o=>o.host===pin.databaseHost&&o.database===pin.databaseName&&o.ssl.rejectUnauthorized));
+  assert.ok(options.every(o=>o.host===pin.databaseHost&&o.database===pin.databaseName&&o.ssl.rejectUnauthorized&&o.ssl.ca===endpoint.ca));
   assert.equal((await c.handle(req(reserve),{site:{id:'other'}})).status,503);
   assert.equal((await c.handle(new Request('https://other.example'+reserve,{method:'POST'}),ctx)).status,404);
  }finally{await c.close();}
@@ -211,7 +218,7 @@ test('pinned scheduler cannot substitute another campaign or mutate the reviewed
  }
  const campaignId='00000000-0000-4000-8000-000000000010',participantIds=[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'));
  const expected=[...participantIds];
- const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId,participantIds}};
+ const pin={mode:'isolated-test',siteId:site,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId,participantIds}};
  const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:{...config.providerScope}};
  const c=await createReviewPinnedCalendarEntrypoint(Pg,pin,endpoint,provider,secret,site,key);
  try{
