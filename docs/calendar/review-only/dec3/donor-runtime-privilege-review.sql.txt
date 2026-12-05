@@ -1,0 +1,145 @@
+-- REVIEW ONLY / NOT A MIGRATION. Do not execute before independent exact-diff approval.
+-- Exact source: 7580f85f845d66a1d38ac0a77ac13d0197d4b36f; pilot-scope-review.sql.txt blob 612022263bdaaf0c67073fd1460d70e8477e7856.
+-- Proposed donor definer closure after the pilot pin overlay. No seed or credentials.
+-- The six lock-only tables need UPDATE privilege for SELECT FOR UPDATE/SHARE;
+-- paired permissive/restrictive RLS policies permit scoped locks, reject actual
+-- writes (WITH CHECK false), and prevent inherited permissive policies widening
+-- the pin. See https://www.postgresql.org/docs/18/sql-createpolicy.html.
+-- Donor owner is NOLOGIN; runtime receives only EXECUTE on three exact functions.
+-- RLS is defense in depth, not proof of capability or transition semantics.
+-- A managed administrative owner transfer may require a separately reviewed
+-- transient membership procedure. No role provisioning or DB changes here.
+BEGIN;
+DO $donor_preflight$
+DECLARE n text; o oid; q text; t oid;
+BEGIN
+ FOREACH n IN ARRAY ARRAY['calendar_test_donor_owner','calendar_test_donor_runtime'] LOOP
+  o:=to_regrole(n)::oid;
+  IF o IS NULL OR NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid=o
+     AND r.rolcanlogin=(n='calendar_test_donor_runtime') AND NOT r.rolsuper AND NOT r.rolbypassrls
+     AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
+     OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=o OR m.roleid=o)
+     OR EXISTS (SELECT 1 FROM pg_database d WHERE d.datdba=o)
+     OR EXISTS (SELECT 1 FROM pg_namespace ns WHERE ns.nspowner=o)
+     OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relowner=o)
+  THEN RAISE EXCEPTION 'Unsafe donor identity'; END IF;
+ END LOOP;
+ FOREACH q IN ARRAY ARRAY['public.campaigns','public.campaign_participants','public.players','calendar_private.campaign_config','calendar_private.checkout_links','calendar_private.checkout_attempts','calendar_private.reservations','calendar_private.reservation_days','calendar_private.reservation_events','calendar_private.checkout_intents','calendar_private.checkout_intent_sessions']
+ LOOP
+  t:=to_regclass(q)::oid;
+  IF t IS NULL OR NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid=t AND c.relkind IN ('r','p') AND c.relrowsecurity)
+    THEN RAISE EXCEPTION 'Missing donor RLS relation'; END IF;
+  IF has_table_privilege('calendar_test_donor_runtime',t,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+   OR has_any_column_privilege('calendar_test_donor_runtime',t,'SELECT,INSERT,UPDATE,REFERENCES')
+   OR has_table_privilege('calendar_test_donor_owner',t,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+   OR has_any_column_privilege('calendar_test_donor_owner',t,'SELECT,INSERT,UPDATE,REFERENCES')
+    THEN RAISE EXCEPTION 'Unexpected baseline donor relation ACL'; END IF;
+ END LOOP;
+END
+$donor_preflight$;
+GRANT USAGE ON SCHEMA public,calendar_private,extensions TO calendar_test_donor_owner;
+GRANT USAGE ON SCHEMA calendar_private TO calendar_test_donor_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.valid_days(integer[]),extensions.digest(text,text) TO calendar_test_donor_owner;
+GRANT SELECT ON public.campaigns TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON public.campaigns AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id));
+CREATE POLICY review_donor_select_bound ON public.campaigns AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id));
+GRANT UPDATE (id) ON public.campaigns TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON public.campaigns AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id)) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON public.campaigns AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaigns.organization_id AND pin.campaign_id=campaigns.id)) WITH CHECK (false);
+GRANT SELECT ON public.campaign_participants TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON public.campaign_participants AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids)));
+CREATE POLICY review_donor_select_bound ON public.campaign_participants AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids)));
+GRANT UPDATE (id) ON public.campaign_participants TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON public.campaign_participants AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids))) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON public.campaign_participants AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_participants.organization_id AND pin.campaign_id=campaign_participants.campaign_id AND campaign_participants.id=ANY(pin.participant_ids))) WITH CHECK (false);
+GRANT SELECT (id,organization_id,status,archived_at) ON public.players TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON public.players AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM public.campaign_participants cp JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.organization_id=cp.organization_id AND pin.campaign_id=cp.campaign_id AND cp.id=ANY(pin.participant_ids) WHERE cp.player_id=players.id AND cp.organization_id=players.organization_id));
+CREATE POLICY review_donor_select_bound ON public.players AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM public.campaign_participants cp JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.organization_id=cp.organization_id AND pin.campaign_id=cp.campaign_id AND cp.id=ANY(pin.participant_ids) WHERE cp.player_id=players.id AND cp.organization_id=players.organization_id));
+GRANT UPDATE (id) ON public.players TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON public.players AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM public.campaign_participants cp JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.organization_id=cp.organization_id AND pin.campaign_id=cp.campaign_id AND cp.id=ANY(pin.participant_ids) WHERE cp.player_id=players.id AND cp.organization_id=players.organization_id)) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON public.players AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM public.campaign_participants cp JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.organization_id=cp.organization_id AND pin.campaign_id=cp.campaign_id AND cp.id=ANY(pin.participant_ids) WHERE cp.player_id=players.id AND cp.organization_id=players.organization_id)) WITH CHECK (false);
+GRANT SELECT ON calendar_private.campaign_config TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.campaign_config AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_config.organization_id AND pin.campaign_id=campaign_config.campaign_id));
+CREATE POLICY review_donor_select_bound ON calendar_private.campaign_config AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_config.organization_id AND pin.campaign_id=campaign_config.campaign_id));
+GRANT UPDATE (campaign_id) ON calendar_private.campaign_config TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON calendar_private.campaign_config AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_config.organization_id AND pin.campaign_id=campaign_config.campaign_id)) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON calendar_private.campaign_config AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=campaign_config.organization_id AND pin.campaign_id=campaign_config.campaign_id)) WITH CHECK (false);
+GRANT SELECT ON calendar_private.checkout_links TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.checkout_links AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_links.organization_id AND pin.campaign_id=checkout_links.campaign_id AND checkout_links.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_donor_select_bound ON calendar_private.checkout_links AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_links.organization_id AND pin.campaign_id=checkout_links.campaign_id AND checkout_links.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (id) ON calendar_private.checkout_links TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON calendar_private.checkout_links AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_links.organization_id AND pin.campaign_id=checkout_links.campaign_id AND checkout_links.participant_id=ANY(pin.participant_ids))) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON calendar_private.checkout_links AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_links.organization_id AND pin.campaign_id=checkout_links.campaign_id AND checkout_links.participant_id=ANY(pin.participant_ids))) WITH CHECK (false);
+GRANT SELECT ON calendar_private.checkout_attempts TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.checkout_attempts AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_donor_select_bound ON calendar_private.checkout_attempts AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (id) ON calendar_private.checkout_attempts TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON calendar_private.checkout_attempts AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids))) WITH CHECK (false);
+CREATE POLICY review_donor_update_bound ON calendar_private.checkout_attempts AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids))) WITH CHECK (false);
+GRANT INSERT (id,attempt_digest,link_id,organization_id,campaign_id,participant_id,reservation_id,expires_at) ON calendar_private.checkout_attempts TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.checkout_attempts AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids))));
+CREATE POLICY review_donor_insert_bound ON calendar_private.checkout_attempts AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_attempts.organization_id AND pin.campaign_id=checkout_attempts.campaign_id AND checkout_attempts.participant_id=ANY(pin.participant_ids))));
+GRANT SELECT ON calendar_private.reservations TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.reservations AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_donor_select_bound ON calendar_private.reservations AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (status,updated_at,checkout_session_id,expires_at) ON calendar_private.reservations TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON calendar_private.reservations AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND (reservations.status IN ('EXPIRED','CHECKOUT_PENDING')));
+CREATE POLICY review_donor_update_bound ON calendar_private.reservations AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND (reservations.status IN ('EXPIRED','CHECKOUT_PENDING')));
+GRANT INSERT (organization_id,campaign_id,participant_id,request_key,request_fingerprint,supporter_name,supporter_email,days,multiplier,base_cents,additional_impact_cents,total_cents,status,expires_at) ON calendar_private.reservations TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.reservations AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='HELD');
+CREATE POLICY review_donor_insert_bound ON calendar_private.reservations AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservations.organization_id AND pin.campaign_id=reservations.campaign_id AND reservations.participant_id=ANY(pin.participant_ids))) AND reservations.status='HELD');
+GRANT SELECT ON calendar_private.reservation_days TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.reservation_days AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+CREATE POLICY review_donor_select_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids)));
+GRANT UPDATE (state) ON calendar_private.reservation_days TO calendar_test_donor_owner;
+CREATE POLICY review_donor_update_allow ON calendar_private.reservation_days AS PERMISSIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND (reservation_days.state IN ('RELEASED','CHECKOUT_PENDING')));
+CREATE POLICY review_donor_update_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR UPDATE TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND (reservation_days.state IN ('RELEASED','CHECKOUT_PENDING')));
+GRANT INSERT (reservation_id,organization_id,campaign_id,participant_id,day_no,state) ON calendar_private.reservation_days TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.reservation_days AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='HELD');
+CREATE POLICY review_donor_insert_bound ON calendar_private.reservation_days AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_days.organization_id AND pin.campaign_id=reservation_days.campaign_id AND reservation_days.participant_id=ANY(pin.participant_ids))) AND reservation_days.state='HELD');
+GRANT INSERT (reservation_id,organization_id,campaign_id,participant_id,event_type,multiplier,base_cents,additional_impact_cents,total_cents) ON calendar_private.reservation_events TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.reservation_events AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type IN ('HELD','EXPIRED','CHECKOUT_PENDING'));
+CREATE POLICY review_donor_insert_bound ON calendar_private.reservation_events AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=reservation_events.organization_id AND pin.campaign_id=reservation_events.campaign_id AND reservation_events.participant_id=ANY(pin.participant_ids))) AND reservation_events.event_type IN ('HELD','EXPIRED','CHECKOUT_PENDING'));
+GRANT SELECT ON calendar_private.checkout_intents TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.checkout_intents AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+CREATE POLICY review_donor_select_bound ON calendar_private.checkout_intents AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope));
+GRANT INSERT (reservation_id,organization_id,campaign_id,participant_id,amount_cents,created_epoch,expiry_epoch,idempotency_key,request_body,provider_scope) ON calendar_private.checkout_intents TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.checkout_intents AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope)));
+CREATE POLICY review_donor_insert_bound ON calendar_private.checkout_intents AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.review_pilot_pin pin WHERE pin.singleton AND pin.organization_id=checkout_intents.organization_id AND pin.campaign_id=checkout_intents.campaign_id AND checkout_intents.participant_id=ANY(pin.participant_ids) AND pin.provider_scope=checkout_intents.provider_scope)));
+GRANT SELECT ON calendar_private.checkout_intent_sessions TO calendar_test_donor_owner;
+CREATE POLICY review_donor_select_allow ON calendar_private.checkout_intent_sessions AS PERMISSIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+CREATE POLICY review_donor_select_bound ON calendar_private.checkout_intent_sessions AS RESTRICTIVE FOR SELECT TO calendar_test_donor_owner USING (EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id));
+GRANT INSERT (reservation_id,session_id) ON calendar_private.checkout_intent_sessions TO calendar_test_donor_owner;
+CREATE POLICY review_donor_insert_allow ON calendar_private.checkout_intent_sessions AS PERMISSIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id)));
+CREATE POLICY review_donor_insert_bound ON calendar_private.checkout_intent_sessions AS RESTRICTIVE FOR INSERT TO calendar_test_donor_owner WITH CHECK ((EXISTS (SELECT 1 FROM calendar_private.checkout_intents i WHERE i.reservation_id=checkout_intent_sessions.reservation_id)));
+-- No DELETE, TRUNCATE, table-wide UPDATE, sequence or grant-option privileges.
+-- Reserve, snapshot and write use the exact pilot-scoped bodies; only security
+-- mode/owner and EXECUTE ACL change. Snapshot is an owner-to-owner same-role call.
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_donor_owner;
+ALTER FUNCTION calendar_private.reserve_donor_review(text,text,integer[],integer,text,text) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.reserve_donor_review(text,text,integer[],integer,text,text) OWNER TO calendar_test_donor_owner;
+REVOKE ALL ON FUNCTION calendar_private.reserve_donor_review(text,text,integer[],integer,text,text) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.reserve_donor_review(text,text,integer[],integer,text,text) TO calendar_test_donor_runtime;
+ALTER FUNCTION calendar_private.durable_checkout_snapshot(text,text) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.durable_checkout_snapshot(text,text) OWNER TO calendar_test_donor_owner;
+REVOKE ALL ON FUNCTION calendar_private.durable_checkout_snapshot(text,text) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.durable_checkout_snapshot(text,text) TO calendar_test_donor_runtime;
+ALTER FUNCTION calendar_private.durable_checkout_write(text,text,text,jsonb,text,text) SECURITY DEFINER;
+ALTER FUNCTION calendar_private.durable_checkout_write(text,text,text,jsonb,text,text) OWNER TO calendar_test_donor_owner;
+REVOKE ALL ON FUNCTION calendar_private.durable_checkout_write(text,text,text,jsonb,text,text) FROM public,anon,authenticated,service_role,calendar_test_donor_runtime;
+GRANT EXECUTE ON FUNCTION calendar_private.durable_checkout_write(text,text,text,jsonb,text,text) TO calendar_test_donor_runtime;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_donor_owner;
+-- Post-install run the combined runtime privilege catalog gate, and compare
+-- exact effective owner table/column/sequence ACLs against this list, all
+-- routines and grants/default ACLs (including public/extension routines).
+-- Before acceptance: test lock-only UPDATE denial even for a pinned row;
+-- cross-pin reads/writes and player deactivation lock race; donor runtime
+-- direct table/guard/legacy function denial; valid reserve, snapshot, intent,
+-- observe and attach; constraint/trigger and rollback behavior. Owner has
+-- scoped read access to all four synthetic participants; capability checks in
+-- the exact routines remain essential for cross-player denial. RLS cannot
+-- enforce old-to-new status transitions alone; exact routines must do that.
+-- Check managed PG version, RLS policy recursion, trigger/extension grants,
+-- UUID defaults, ownership transfer and all preexisting ACLs independently.
+-- Financial and expiry definer closures remain separate unresolved dependencies.
+ROLLBACK;
