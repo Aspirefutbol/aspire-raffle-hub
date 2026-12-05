@@ -7,6 +7,8 @@ import {createReviewDonorRateIngress,type RatePort} from './stripe-test-donor-ra
 // Gross historical PAID sponsorship is NOT net cash after refunds/disputes.
 export const inventoryPath='/api/calendar/test/inventory';
 export const inventorySql='select calendar_private.read_donor_inventory_review($1) as value';
+export const attemptPath='/api/calendar/test/status';
+export const attemptSql='select calendar_private.read_donor_attempt_review($1,$2) as value';
 const states=['AVAILABLE','HELD','CHECKOUT_PENDING','PAID','REFUNDED'] as const;
 const invalid=()=>Error('TEST calendar inventory unavailable.');
 const exact=(v:unknown,keys:readonly string[]):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
@@ -30,6 +32,18 @@ export function parseReviewDonorInventory(v:unknown){
    grossPaidBaseCents:base,grossPaidAdditionalImpactCents:extra,grossPaidTotalCents:base+extra,
    accounting:'gross-history-not-net' as const};
 }
+// Committed reservation state for exactly one attempt; not net financial accounting.
+export function parseReviewDonorAttempt(v:unknown){
+ if(!exact(v,['status','days','multiplier','totalCents'])||
+  !['HELD','CHECKOUT_PENDING','PAID','REFUNDED','EXPIRED','CANCELLED'].some(s=>s===v.status)||
+  !Array.isArray(v.days)||!v.days.length||v.days.length>31||!multiplier(v.multiplier))throw invalid();
+ const days=v.days as unknown[];
+ if(days.some((d,i)=>typeof d!=='number'||!Number.isInteger(d)||d<1||d>31||
+  (i>0&&d<=Number(days[i-1]))))throw invalid();
+ const total=(days as number[]).reduce((a,b)=>a+b,0)*100*v.multiplier;
+ if(v.totalCents!==total)throw invalid();
+ return {status:v.status as 'HELD'|'CHECKOUT_PENDING'|'PAID'|'REFUNDED'|'EXPIRED'|'CANCELLED',days:days as number[],multiplier:v.multiplier,totalCents:total};
+}
 const response=(status:number,body:unknown={error:'TEST calendar unavailable; retry or reconcile.'})=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'}});
 async function readBody(request:Request):Promise<unknown>{
  const length=request.headers.get('content-length');
@@ -52,7 +66,8 @@ export function createReviewDonorInventory(primary:PrimaryPool,rate:RatePort,sit
  return async(request:Request,verifiedClientKey:string):Promise<Response>=>{
   try{
    const url=new URL(request.url);
-   if(url.origin!==siteOrigin||url.pathname!==inventoryPath||url.search||url.hash)return response(404);
+   const isAttempt=url.pathname===attemptPath;
+   if(url.origin!==siteOrigin||(!isAttempt&&url.pathname!==inventoryPath)||url.search||url.hash)return response(404);
    if(request.method!=='POST')return response(405);
    if(request.headers.get('origin')!==siteOrigin)return response(403);
    const fetchSite=request.headers.get('sec-fetch-site');
@@ -69,9 +84,9 @@ export function createReviewDonorInventory(primary:PrimaryPool,rate:RatePort,sit
    // this read, not an authorization credential. Link is the sole capability.
    if(!await ingress.admit([{key:'calendar:test:link:'+link,limit:60,windowSeconds:60},{key:'calendar:test:attempt:'+attempt,limit:10,windowSeconds:60}]))return response(429);
    const snapshot=await db.transaction(async tx=>{
-    const result=await tx.query(inventorySql,[link]);
+    const result=await tx.query(isAttempt?attemptSql:inventorySql,isAttempt?[link,attempt]:[link]);
     if(result.rows.length!==1)throw invalid();
-    return parseReviewDonorInventory(result.rows[0].value);
+    return isAttempt?parseReviewDonorAttempt(result.rows[0].value):parseReviewDonorInventory(result.rows[0].value);
    });
    return response(200,snapshot);
   }catch{return response(503);}

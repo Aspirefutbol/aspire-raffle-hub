@@ -78,6 +78,18 @@ export function parseReviewBrowserInventory(v:unknown){
  if(v.sponsoredDayCount!==count||v.grossPaidBaseCents!==base||v.grossPaidAdditionalImpactCents!==extra||v.grossPaidTotalCents!==base+extra)throw bad();
  return {mode:v.mode as 'fixed'|'supporter_choice',fixedMultiplier:v.fixedMultiplier as number|null,days,sponsoredDayCount:count,grossPaidBaseCents:base,grossPaidAdditionalImpactCents:extra,grossPaidTotalCents:base+extra,accounting:'gross-history-not-net' as const};
 }
+// Committed reservation state for exactly one attempt; not net financial accounting.
+export function parseReviewBrowserAttempt(v:unknown){
+ if(!exact(v,['status','days','multiplier','totalCents'])||
+  !['HELD','CHECKOUT_PENDING','PAID','REFUNDED','EXPIRED','CANCELLED'].some(s=>s===v.status)||
+  !Array.isArray(v.days)||!v.days.length||v.days.length>31||!mult(v.multiplier))throw bad();
+ const days=v.days as unknown[];
+ if(days.some((d,i)=>typeof d!=='number'||!Number.isInteger(d)||d<1||d>31||
+  (i>0&&d<=Number(days[i-1]))))throw bad();
+ const total=(days as number[]).reduce((a,b)=>a+b,0)*100*v.multiplier;
+ if(v.totalCents!==total)throw bad();
+ return {status:v.status as 'HELD'|'CHECKOUT_PENDING'|'PAID'|'REFUNDED'|'EXPIRED'|'CANCELLED',days:days as number[],multiplier:v.multiplier,totalCents:total};
+}
 const selection=(s:Selection)=>{
  if(!exact(s,['days','multiplier','supporterName','supporterEmail'])||!Array.isArray(s.days)||!s.days.length||s.days.length>31||s.days.some(d=>!Number.isInteger(d)||d<1||d>31)||new Set(s.days).size!==s.days.length||!mult(s.multiplier)||typeof s.supporterName!=='string'||typeof s.supporterEmail!=='string')throw bad();
  const name=s.supporterName.trim(),email=s.supporterEmail.trim().toLowerCase();
@@ -90,7 +102,7 @@ export function createReviewBrowserCalendar(caps:Caps,request:typeof fetch=globa
  let busy=false,locked:Selection|undefined;
  // One in-flight operation per client; retain exact attempted selection in
  // memory after uncertain reserve. Never mint a replacement attempt on error.
- async function post(action:'inventory'|'reserve'|'checkout',body:object){
+ async function post(action:'inventory'|'reserve'|'checkout'|'status',body:object){
   if(busy)throw bad();busy=true;
   try{
    const r=await request('/api/calendar/test/'+action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...scope,...body}),cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',mode:'same-origin'});
@@ -100,6 +112,7 @@ export function createReviewBrowserCalendar(caps:Caps,request:typeof fetch=globa
  }
  return {
   async inventory(){return parseReviewBrowserInventory(await post('inventory',{}));},
+  async status(){return parseReviewBrowserAttempt(await post('status',{}));},
   async reserve(input:Selection){
    const s=selection(input);
    if(busy||locked&&JSON.stringify(locked)!==JSON.stringify(s))throw bad();

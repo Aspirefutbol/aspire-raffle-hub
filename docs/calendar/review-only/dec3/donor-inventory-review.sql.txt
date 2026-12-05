@@ -100,4 +100,144 @@ GRANT CREATE ON SCHEMA calendar_private TO calendar_test_donor_owner;
 ALTER FUNCTION calendar_private.read_donor_inventory_review(text) OWNER TO calendar_test_donor_owner;
 REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_donor_owner;
 GRANT EXECUTE ON FUNCTION calendar_private.read_donor_inventory_review(text) TO calendar_test_donor_runtime;
+CREATE FUNCTION calendar_private.read_donor_attempt_review(p_link text,p_attempt text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path='' AS $
+DECLARE
+ l calendar_private.checkout_links;
+ c public.campaigns;
+ cp public.campaign_participants;
+ cfg calendar_private.campaign_config;
+ org_id uuid;
+ camp_id uuid;
+ part_id uuid;
+ checked_at timestamptz;
+ result jsonb;
+BEGIN
+ IF p_link IS NULL OR p_attempt IS NULL OR p_link=p_attempt OR p_link !~ '^[0-9a-f]{64}
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links WHERE link_digest=p_link;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ org_id:=l.organization_id; camp_id:=l.campaign_id; part_id:=l.participant_id;
+ PERFORM calendar_private.assert_review_pilot_participant(org_id,camp_id,part_id);
+ -- Same authorization lock order as reserve; hold until the read transaction commits.
+ SELECT * INTO c FROM public.campaigns
+  WHERE id=camp_id AND organization_id=org_id FOR SHARE;
+ IF NOT FOUND OR c.campaign_type NOT IN ('calendar','sponsor_a_day') OR c.status<>'ACTIVE' OR c.archived_at IS NOT NULL THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO cp FROM public.campaign_participants
+  WHERE id=part_id AND organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR cp.status<>'active' THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM public.players p WHERE p.id=cp.player_id AND p.organization_id=org_id
+  AND p.status='active' AND p.archived_at IS NULL FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links
+  WHERE link_digest=p_link AND organization_id=org_id AND campaign_id=camp_id AND participant_id=part_id FOR SHARE;
+ IF NOT FOUND OR l.revoked_at IS NOT NULL THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO cfg FROM calendar_private.campaign_config
+  WHERE organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR NOT cfg.enabled THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ checked_at:=clock_timestamp();
+ IF l.expires_at<=checked_at OR c.starts_at IS NULL OR c.sales_close_at IS NULL
+  OR checked_at<c.starts_at OR checked_at>=c.sales_close_at THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ OR p_attempt !~ '^[0-9a-f]{64}
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links WHERE link_digest=p_link;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ org_id:=l.organization_id; camp_id:=l.campaign_id; part_id:=l.participant_id;
+ PERFORM calendar_private.assert_review_pilot_participant(org_id,camp_id,part_id);
+ -- Same authorization lock order as reserve; hold until the read transaction commits.
+ SELECT * INTO c FROM public.campaigns
+  WHERE id=camp_id AND organization_id=org_id FOR SHARE;
+ IF NOT FOUND OR c.campaign_type NOT IN ('calendar','sponsor_a_day') OR c.status<>'ACTIVE' OR c.archived_at IS NOT NULL THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO cp FROM public.campaign_participants
+  WHERE id=part_id AND organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR cp.status<>'active' THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM public.players p WHERE p.id=cp.player_id AND p.organization_id=org_id
+  AND p.status='active' AND p.archived_at IS NULL FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links
+  WHERE link_digest=p_link AND organization_id=org_id AND campaign_id=camp_id AND participant_id=part_id FOR SHARE;
+ IF NOT FOUND OR l.revoked_at IS NOT NULL THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO cfg FROM calendar_private.campaign_config
+  WHERE organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR NOT cfg.enabled THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ checked_at:=clock_timestamp();
+ IF l.expires_at<=checked_at OR c.starts_at IS NULL OR c.sales_close_at IS NULL
+  OR checked_at<c.starts_at OR checked_at>=c.sales_close_at THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links WHERE link_digest=p_link;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ org_id:=l.organization_id; camp_id:=l.campaign_id; part_id:=l.participant_id;
+ PERFORM calendar_private.assert_review_pilot_participant(org_id,camp_id,part_id);
+ -- Same authorization lock order as reserve; hold until the read transaction commits.
+ SELECT * INTO c FROM public.campaigns
+  WHERE id=camp_id AND organization_id=org_id FOR SHARE;
+ IF NOT FOUND OR c.campaign_type NOT IN ('calendar','sponsor_a_day') OR c.status<>'ACTIVE' OR c.archived_at IS NOT NULL THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ SELECT * INTO cp FROM public.campaign_participants
+  WHERE id=part_id AND organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR cp.status<>'active' THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM public.players p WHERE p.id=cp.player_id AND p.organization_id=org_id
+  AND p.status='active' AND p.archived_at IS NULL FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links
+  WHERE link_digest=p_link AND organization_id=org_id AND campaign_id=camp_id AND participant_id=part_id FOR SHARE;
+ IF NOT FOUND OR l.revoked_at IS NOT NULL THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ SELECT * INTO cfg FROM calendar_private.campaign_config
+  WHERE organization_id=org_id AND campaign_id=camp_id FOR SHARE;
+ IF NOT FOUND OR NOT cfg.enabled THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ checked_at:=clock_timestamp();
+ IF l.expires_at<=checked_at OR c.starts_at IS NULL OR c.sales_close_at IS NULL
+  OR checked_at<c.starts_at OR checked_at>=c.sales_close_at THEN
+  RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501';
+ END IF;
+ -- The attempt must already exist. Absence is not a terminal result: a
+ -- reserve request could still be in flight. Never return a reset grant.
+ -- Single statement snapshot, no PII, provider IDs, or mutable write.
+ SELECT jsonb_build_object('status',r.status,'days',to_jsonb(r.days),
+  'multiplier',r.multiplier,'totalCents',r.total_cents)
+ INTO result
+ FROM calendar_private.checkout_attempts a
+ JOIN calendar_private.reservations r ON r.id=a.reservation_id
+  AND r.organization_id=a.organization_id AND r.campaign_id=a.campaign_id AND r.participant_id=a.participant_id
+ WHERE a.attempt_digest=p_attempt AND a.link_id=l.id
+  AND a.organization_id=org_id AND a.campaign_id=camp_id AND a.participant_id=part_id
+  AND a.revoked_at IS NULL AND a.expires_at>checked_at
+  AND r.status IN ('HELD','CHECKOUT_PENDING','PAID','REFUNDED','EXPIRED','CANCELLED')
+  AND ARRAY(SELECT d.day_no::integer FROM calendar_private.reservation_days d
+   WHERE d.reservation_id=r.id AND d.organization_id=org_id AND d.campaign_id=camp_id AND d.participant_id=part_id
+   AND d.state=CASE WHEN r.status IN ('EXPIRED','CANCELLED') THEN 'RELEASED' ELSE r.status END ORDER BY d.day_no)
+   =ARRAY(SELECT x FROM unnest(r.days) x ORDER BY x)
+  AND NOT EXISTS(SELECT 1 FROM calendar_private.reservation_days d WHERE d.reservation_id=r.id
+   AND (d.organization_id<>org_id OR d.campaign_id<>camp_id OR d.participant_id<>part_id
+   OR d.state<>CASE WHEN r.status IN ('EXPIRED','CANCELLED') THEN 'RELEASED' ELSE r.status END))
+  AND (r.status NOT IN ('CHECKOUT_PENDING','PAID','REFUNDED') OR EXISTS(
+    SELECT 1 FROM calendar_private.checkout_intents i
+    JOIN calendar_private.checkout_intent_sessions s ON s.reservation_id=i.reservation_id
+    JOIN calendar_private.review_pilot_pin pin ON pin.singleton AND pin.provider_scope=i.provider_scope
+    WHERE i.reservation_id=r.id AND i.organization_id=org_id AND i.campaign_id=camp_id
+     AND i.participant_id=part_id AND i.amount_cents=r.total_cents AND s.session_id=r.checkout_session_id
+  ));
+ IF result IS NULL THEN RAISE EXCEPTION 'Calendar unavailable.' USING ERRCODE='42501'; END IF;
+ RETURN result;
+END;
+$;
+REVOKE ALL ON FUNCTION calendar_private.read_donor_attempt_review(text,text) FROM PUBLIC,anon,authenticated,service_role,
+ calendar_test_rate_runtime,calendar_test_financial_runtime,calendar_test_expiry_runtime;
+GRANT CREATE ON SCHEMA calendar_private TO calendar_test_donor_owner;
+ALTER FUNCTION calendar_private.read_donor_attempt_review(text,text) OWNER TO calendar_test_donor_owner;
+REVOKE CREATE ON SCHEMA calendar_private FROM calendar_test_donor_owner;
+GRANT EXECUTE ON FUNCTION calendar_private.read_donor_attempt_review(text,text) TO calendar_test_donor_runtime;
 ROLLBACK;

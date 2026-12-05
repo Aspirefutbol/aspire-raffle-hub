@@ -88,3 +88,12 @@ test('failed fragment rewrite preserves same attempt for recovery',()=>{
  const restored=openReviewCalendar(href,origin,tab,()=>{},()=>assert.fail('must not rotate'));
  assert.equal(restored.attempt,attempt);
 });
+
+test('return reconciliation reads exact committed attempt without resetting or sending contact data',async()=>{
+ const calls=[],v={status:'CHECKOUT_PENDING',days:[1,31],multiplier:5,totalCents:16000};
+ const c=createReviewBrowserCalendar({link,attempt},async(p,o)=>{calls.push([p,JSON.parse(o.body)]);return reply(v);});
+ assert.equal((await c.status()).status,'CHECKOUT_PENDING');v.status='PAID';assert.equal((await c.status()).status,'PAID');
+ v.totalCents=1;await assert.rejects(c.status());
+ assert(calls.every(([p,b])=>p==='/api/calendar/test/status'&&JSON.stringify(b)===JSON.stringify({link,attempt})));
+ await assert.rejects(createReviewBrowserCalendar({link,attempt},async()=>reply({error:'unavailable'},503)).status());
+});

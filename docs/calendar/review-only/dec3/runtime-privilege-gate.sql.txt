@@ -45,6 +45,7 @@ expected(lane,sig) AS (VALUES
  ('donor','calendar_private.durable_checkout_snapshot(text,text)'),
  ('donor','calendar_private.durable_checkout_write(text,text,text,jsonb,text,text)'),
  ('donor','calendar_private.read_donor_inventory_review(text)'),
+ ('donor','calendar_private.read_donor_attempt_review(text,text)'),
  ('rate','calendar_private.admit_donor_rate_review(text,text,text)'),
  ('financial','calendar_private.commit_scoped_test_financial(jsonb)'),
  ('expiry','calendar_private.reconcile_observed_held_expiry(uuid,text,bigint,bigint,text)'),

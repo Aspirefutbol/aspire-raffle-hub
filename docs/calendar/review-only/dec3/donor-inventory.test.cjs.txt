@@ -1,7 +1,7 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const {createReviewNetlifyDonorMount,createReviewDonorPoolPorts}=require('./compiled/stripe-test-donor-pool-mount.js');
-const {parseReviewDonorInventory,inventorySql,inventoryPath}=require('./compiled/stripe-test-donor-inventory.js');
+const {parseReviewDonorInventory,inventorySql,inventoryPath,attemptSql,attemptPath,parseReviewDonorAttempt}=require('./compiled/stripe-test-donor-inventory.js');
 const {newCalendarCapability,calendarCapabilityDigest}=require('./compiled/stripe-test-donor-boundary.js');
 const site='00000000-0000-4000-8000-000000000001',origin='https://synthetic.example';
 const endpoint={host:'db.synthetic.example',database:'synthetic',ca:'-----BEGIN CERTIFICATE-----\nsynthetic-only',donorPassword:'synthetic-donor-password-1',ratePassword:'synthetic-rate-password-2'};
@@ -10,11 +10,13 @@ const snapshot=(day=1,m=1)=>({mode:'supporter_choice',fixedMultiplier:null,days:
 function fixture(options={}){
  const links=Array.from({length:4},()=>newCalendarCapability('link'));
  const data=new Map(links.map((x,i)=>[calendarCapabilityDigest('link',x),snapshot(i+1,i+1)]));
+ const attempts=new Map();
  const log=[],config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>assert.fail('unexpected provider request')};
  const factory=o=>({connect:async()=>({query:async(q,args)=>{
   log.push({role:o.user,q,args});
   if(q.startsWith('select current_user'))return {rows:[{active_role:o.user,login_role:o.user,db:endpoint.database,standby:false,read_only:'off',rolcanlogin:true,rolsuper:false,rolbypassrls:false,rolcreaterole:false,rolcreatedb:false,rolreplication:false,no_memberships:true,not_database_owner:true}]};
   if(q===rateSql)return {rows:[{admitted:options.denyStage!==args[0]}]};
+  if(q===attemptSql){const v=attempts.get(args.join(':'));if(!v)throw Error('denied');return {rows:[{value:v}]};}
   if(q===inventorySql){const v=data.get(args[0]);if(!v)throw Error('denied');return {rows:[{value:v}]};}
   if(q==='COMMIT'&&options.failCommit)throw Error('uncertain');
   if(['BEGIN ISOLATION LEVEL READ COMMITTED','COMMIT','ROLLBACK'].includes(q))return {rows:[]};
@@ -23,7 +25,7 @@ function fixture(options={}){
  const handler=createReviewNetlifyDonorMount(factory,endpoint,config,site,Buffer.alloc(32,17));
  const ctx={site:{id:site},ip:'192.0.2.1'},attempt=newCalendarCapability('attempt');
  const request=(body,patch={})=>new Request(origin+inventoryPath,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body),...patch});
- return {links,data,log,factory,handler,ctx,attempt,request};
+ return {links,data,attempts,log,factory,handler,ctx,attempt,request};
 }
 test('all days and five multipliers; gross progress never counts held, pending, or refunded',()=>{
  for(let m=1;m<=5;m++){
@@ -81,5 +83,31 @@ test('inventory transaction cannot transition to reserve, checkout write, or a s
  await assert.rejects(c.query(inventorySql,[calendarCapabilityDigest('link',f.links[1])]));
  await assert.rejects(c.query('select calendar_private.durable_checkout_write($1,$2,$3,$4::jsonb,$5,$6) as value',['a','b','intent',null,null,'scope']));
  await assert.rejects(c.query('select calendar_private.reserve_donor_review($1,$2,$3::integer[],$4,$5,$6) as value',['a','b',[1],1,'N','e']));
+ await c.query('COMMIT');c.release();
+});
+
+test('attempt read uses both scoped capabilities; missing or different player never proves terminal',async()=>{
+ const f=fixture(),key=calendarCapabilityDigest('link',f.links[0])+':'+calendarCapabilityDigest('attempt',f.attempt);
+ const status=(link=f.links[0],attempt=f.attempt)=>f.handler(new Request(origin+attemptPath,{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify({link,attempt})}),f.ctx);
+ assert.equal((await status()).status,503);
+ for(const state of ['HELD','CHECKOUT_PENDING','PAID','REFUNDED','EXPIRED','CANCELLED']){
+  const fact={status:state,days:[1,31],multiplier:5,totalCents:16000};f.attempts.set(key,fact);
+  const r=await status();assert.equal(r.status,200);assert.deepEqual(await r.json(),fact);
+ }
+ assert.equal((await status(f.links[1])).status,503);
+ assert.equal((await status(f.links[0],newCalendarCapability('attempt'))).status,503);
+ assert(f.log.filter(x=>x.q===attemptSql).every(x=>x.args.length===2));
+});
+test('status projection rejects absence, unknown, tampered pricing and extra fields',()=>{
+ const v={status:'PAID',days:[1,31],multiplier:5,totalCents:16000};
+ for(const x of [null,{...v,status:'NOT_FOUND'},{...v,totalCents:1},{...v,days:[31,1]},{...v,email:'synthetic@example.invalid'}])assert.throws(()=>parseReviewDonorAttempt(x));
+});
+test('attempt read remains exclusive within donor transaction',async()=>{
+ const f=fixture(),l=calendarCapabilityDigest('link',f.links[0]),a=calendarCapabilityDigest('attempt',f.attempt);
+ f.attempts.set(l+':'+a,{status:'HELD',days:[1],multiplier:1,totalCents:100});
+ const c=await createReviewDonorPoolPorts(f.factory,endpoint).primary.connect();
+ await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');await c.query(attemptSql,[l,a]);
+ await assert.rejects(c.query(inventorySql,[l]));await assert.rejects(c.query(attemptSql,[l,a]));
+ await assert.rejects(c.query('select calendar_private.durable_checkout_write($1,$2,$3,$4::jsonb,$5,$6) as value',[l,a,'attach',null,null,'scope']));
  await c.query('COMMIT');c.release();
 });
