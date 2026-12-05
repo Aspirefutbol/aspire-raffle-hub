@@ -110,7 +110,7 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
       ['rate-runtime-privilege-review.sql','d8bc1abc3b2aca7259b8006135658dec37a4b4015845c659985a926da36fce81'],
       ['donor-runtime-privilege-review.sql','0ef31e0aa26cbda526e76ed278cc3b404574bffaeb6e74eb117020c6ac81990a'],
       ['financial-expiry-runtime-privilege-review.sql','cdd88dc914627ec24315f7abe3e991a745abc2abb79cc69ae269cb1f800fca02'],
-      ['donor-inventory-review.sql','c5314b6abb8e5c3e7f1a75c16eae94f31aca6ec9437095a645aaa57fd9c9b4cc'],
+      ['donor-inventory-review.sql','f4e174045a8d00a22a8e7a32d2e1d974cde8c667b94b9489d4e2d2f0632e105c'],
       ['runtime-privilege-gate.sql','96812f7e0e6c3c12150742cd80d380b749606a76cb9378de74eeccad8f200dd2']
     ];
     for (const [name,digest] of reviewSql) {
