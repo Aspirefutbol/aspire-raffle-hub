@@ -85,16 +85,22 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     // Exact current SQL overlay and catalog gate are part of this same
     // review target. The selector above is the baseline; the pilot overlay
     // replaces it and six other routines after baseline installation.
-    // Neither SQL artifact is executed by this mock-only runner.
+    // The rate privilege proposal follows the baseline donor-rate SQL; it
+    // is a rollback-only draft, not an approved owner transfer. The catalog
+    // gate is a separate read-only post-install check. Donor, financial and
+    // expiry definer conversions remain unresolved. No SQL is executed here.
     const reviewSql = [
       ['pilot-scope-review.sql','fb2b9fbe9550fb78225d732ab6f6bf63c98ab98cc9584d8d74cd0ab98f3e8c22'],
+      ['rate-runtime-privilege-review.sql','d8bc1abc3b2aca7259b8006135658dec37a4b4015845c659985a926da36fce81'],
       ['runtime-privilege-gate.sql','3717819663174bb2cf008944007777fd6d3453494e44a1337686d5fb02905668']
     ];
     for (const [name,digest] of reviewSql) {
       const data=fs.readFileSync(path.join(path.dirname(manifestPath),name+'.txt'));
       if (sha(data)!==digest || entries.some(e=>e[0]==='sql-review/'+name)) throw Error('Review SQL checksum or layout mismatch: '+name);
-      if (name==='pilot-scope-review.sql' &&
-          (!/^BEGIN;$/m.test(data.toString('utf8')) || !/ROLLBACK;\s*$/.test(data.toString('utf8')))) throw Error('Pilot SQL must remain rollback-only review text');
+      if (name!=='runtime-privilege-gate.sql' &&
+          (!/^BEGIN;$/m.test(data.toString('utf8')) || !/ROLLBACK;\s*(?:--[^\n]*\n\s*)*$/.test(data.toString('utf8')))) throw Error('SQL overlay must remain rollback-only review text: '+name);
+      if (name==='runtime-privilege-gate.sql' &&
+          (!/^BEGIN READ ONLY;$/m.test(data.toString('utf8')) || !/ROLLBACK;\s*(?:--[^\n]*\n\s*)*$/.test(data.toString('utf8')))) throw Error('Catalog gate must remain read-only review text');
       entries.push(['sql-review/'+name,data]);
     }
   }
@@ -115,7 +121,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
     const result = child(['--require',path.join(temp,'deny-network.cjs'),'--test','--test-concurrency=1',...tests]);
-    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,sqlExecuted:false};
+    return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,sqlExecuted:false};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 module.exports={run};
