@@ -61,7 +61,7 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([poolName,poolSource]);
     const poolTestName = 'donor-pool-mount.test.cjs';
     const poolTest = fs.readFileSync(path.join(path.dirname(manifestPath),poolTestName+'.txt'));
-    if (sha(poolTest) !== '1b107e502dc51e1ad6ccf5448e1f134ec4355921da7c916614abbca1cd72313d' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
+    if (sha(poolTest) !== '394f534d61eec93bb0410a364f43b711d6d881e71662424541783f979dbd1ff6' || entries.some(e=>e[0]===poolTestName)) throw Error('Pool mount test checksum or layout mismatch');
     entries.push([poolTestName,poolTest]);
     const inventorySourceName='candidate/lib/calendar/stripe-test-donor-inventory.ts';
     const inventorySource=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-donor-inventory.ts.txt'));

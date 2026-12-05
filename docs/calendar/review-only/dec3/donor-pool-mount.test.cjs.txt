@@ -36,11 +36,12 @@ test('proposed mount rejects untrusted context and routes valid platform context
  const f=factoryFixture(),origin='https://synthetic.example',siteId='00000000-0000-4000-8000-000000000001';
  const config={secretKey:'sk_test_synthetic',siteOrigin:origin,providerScope:{accountId:'acct_demo',markerPriceId:'price_demo'},request:async()=>{assert.fail('unexpected provider call');}};
  const handler=createReviewNetlifyDonorMount(f.factory,e,config,siteId,Buffer.alloc(32,17));
- assert.deepEqual(donorMountPaths,['/api/calendar/test/reserve','/api/calendar/test/checkout','/api/calendar/test/inventory']);
- const req=()=>new Request(origin+donorMountPaths[0],{method:'POST',headers:{origin,'content-type':'application/json'},body:'{}'});
- assert.equal((await handler(req(),undefined)).status,503);assert.equal(f.log.length,0);
- assert.equal((await handler(req(),{site:{id:siteId},ip:'192.0.2.1'})).status,400);
- assert.equal(f.log.filter(x=>x[1]===sql).length,1);assert(f.log.every(x=>x[0]==='calendar_test_rate_runtime'));
+ assert.deepEqual(donorMountPaths,['/api/calendar/test/reserve','/api/calendar/test/checkout','/api/calendar/test/inventory','/api/calendar/test/status']);
+ const req=(path)=>new Request(origin+path,{method:'POST',headers:{origin,'content-type':'application/json'},body:'{}'});
+ for(const path of donorMountPaths)assert.equal((await handler(req(path),undefined)).status,503);
+ assert.equal(f.log.length,0);
+ for(const path of donorMountPaths)assert.equal((await handler(req(path),{site:{id:siteId},ip:'192.0.2.1'})).status,400);
+ assert.equal(f.log.filter(x=>x[1]===sql).length,4);assert(f.log.every(x=>x[0]==='calendar_test_rate_runtime'));
 });
 
 test('donor SQL lane permits only exact scoped reserve or snapshot/write transaction',async()=>{
