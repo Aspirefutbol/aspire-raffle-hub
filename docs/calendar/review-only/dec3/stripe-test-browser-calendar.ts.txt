@@ -42,9 +42,9 @@ export function openReviewCalendar(href:string,origin:string,store:TabStore,repl
   if(!valid('attempt',attempt))throw bad();
   // Persist and verify first; losing storage must not consume the only share
   // link. If history rewriting fails, reopening still uses the same attempt.
-  store.setItem(storageKey,JSON.stringify({link,attempt}));
+  store.setItem(storageKey,JSON.stringify({link,attempt,started:false}));
   const saved=readReviewCaps(store);
-  if(!saved||saved.link!==link||saved.attempt!==attempt)throw bad();
+  if(!saved||saved.link!==link||saved.attempt!==attempt||reviewCalendarAttemptStarted(store,saved))throw bad();
   replace(route);
   return {link,attempt,returning:false as const};
  }
@@ -56,12 +56,33 @@ export function openReviewCalendar(href:string,origin:string,store:TabStore,repl
  if(u.search)replace(route);
  return {...caps,returning:u.search!==''};
 }
-function readReviewCaps(store:TabStore):Caps|null{
+function readReviewRecord(store:TabStore):(Caps&{started:boolean})|null{
  const raw=store.getItem(storageKey);
  if(raw===null)return null;
  let caps:unknown;try{caps=JSON.parse(raw);}catch{throw bad();}
- if(!exact(caps,['link','attempt'])||!valid('link',caps.link)||!valid('attempt',caps.attempt))throw bad();
- return {link:caps.link,attempt:caps.attempt};
+ // Legacy records cannot prove no prior reserve; conservatively reconcile.
+ const legacy=exact(caps,['link','attempt']);
+ if(!(legacy||exact(caps,['link','attempt','started']))||!valid('link',caps.link)||!valid('attempt',caps.attempt)||(!legacy&&typeof caps.started!=='boolean'))throw bad();
+ return {link:caps.link,attempt:caps.attempt,started:legacy||caps.started===true};
+}
+function readReviewCaps(store:TabStore):Caps|null{
+ const record=readReviewRecord(store);
+ return record?{link:record.link,attempt:record.attempt}:null;
+}
+function scopedReviewRecord(store:TabStore,caps:Caps){
+ const record=readReviewRecord(store);
+ if(!record||record.link!==caps.link||record.attempt!==caps.attempt)throw bad();
+ return record;
+}
+// Persist a non-PII ambiguity marker before any reserve request. A failed
+// write must prevent the network call; a reload may not reset an attempt.
+export function reviewCalendarAttemptStarted(store:TabStore,caps:Caps){
+ return scopedReviewRecord(store,caps).started;
+}
+export function markReviewCalendarAttemptStarted(store:TabStore,caps:Caps){
+ const record=scopedReviewRecord(store,caps);
+ if(!record.started)store.setItem(storageKey,JSON.stringify({...record,started:true}));
+ if(!scopedReviewRecord(store,caps).started)throw bad();
 }
 // Local clearing is NOT cancellation or release. UI must not offer automatic
 // restart after ambiguous reserve/checkout, elapsed client timer or return hint.

@@ -1,0 +1,100 @@
+"use client";
+// REVIEW ONLY: proposed donor view for the existing /calendar/aspire-south route.
+// Do not import or mount until independent approval, actual synthetic TEST
+// environment and CSP/referrer-policy review. Family sharing remains separate.
+import { useEffect, useRef, useState } from "react";
+import { openReviewCalendar, createReviewBrowserCalendar, reviewCalendarAttemptStarted, markReviewCalendarAttemptStarted } from "../../lib/calendar/stripe-test-browser-calendar";
+
+type Client=ReturnType<typeof createReviewBrowserCalendar>;
+type Inventory=Awaited<ReturnType<Client["inventory"]>>;
+type Attempt=Awaited<ReturnType<Client["status"]>>;
+type Session={client:Client;caps:{link:string;attempt:string}};
+type Lang="en"|"es";
+const copy={
+ en:{title:"Sponsor a Day",test:"STRIPE TEST — synthetic players only. No real donor information.",loading:"Loading secure calendar",choose:"Choose available days",gross:"Historical gross sponsorship (not net)",funded:"Days sponsored",impact:"Multiplier",total:"Sponsorship total",reserve:"Reserve selected days",checkout:"Continue to Stripe TEST",refresh:"Check payment status",pending:"Payment not confirmed. Check status before trying again.",failed:"Unable to verify this attempt. Do not start another payment; retry status or contact support.",held:"Days held",paid:"Payment confirmed",refunded:"Refund recorded",expired:"Reservation expired",cancelled:"Reservation cancelled",available:"Available",blocked:"Unavailable",selection:"Selected",language:"Español",support:"This pilot allows one sponsorship attempt per link session. Contact support for a new attempt."},
+ es:{title:"Patrocina un Día",test:"STRIPE PRUEBA — solo jugadores ficticios. No uses datos reales.",loading:"Cargando calendario seguro",choose:"Elige días disponibles",gross:"Patrocinio histórico bruto (no neto)",funded:"Días patrocinados",impact:"Multiplicador",total:"Total del patrocinio",reserve:"Reservar días seleccionados",checkout:"Continuar a Stripe PRUEBA",refresh:"Consultar estado de pago",pending:"Pago sin confirmar. Consulta el estado antes de intentar de nuevo.",failed:"No se pudo verificar este intento. No inicies otro pago; consulta el estado o contacta a soporte.",held:"Días reservados",paid:"Pago confirmado",refunded:"Reembolso registrado",expired:"Reserva vencida",cancelled:"Reserva cancelada",available:"Disponible",blocked:"No disponible",selection:"Seleccionado",language:"English",support:"Esta prueba permite un intento de patrocinio por sesión del enlace. Contacta a soporte para otro intento."}
+} as const;
+export function AspireSouthTestCalendar({initialLanguage="en"}:{initialLanguage?:Lang}){
+ const [lang,setLang]=useState<Lang>(initialLanguage);
+ const [inventory,setInventory]=useState<Inventory|null>(null);
+ const [attempt,setAttempt]=useState<Attempt|null>(null);
+ const [days,setDays]=useState<number[]>([]);
+ const [mult,setMult]=useState(1);
+ const [busy,setBusy]=useState(true);
+ const [started,setStarted]=useState(true);
+ const [failed,setFailed]=useState(false);
+ const session=useRef<Session|null>(null), lock=useRef(true);
+ const t=copy[lang],money=(c:number)=>new Intl.NumberFormat(lang==="es"?"es-US":"en-US",{style:"currency",currency:"USD"}).format(c/100);
+ function updateInventory(next:Inventory){setInventory(next);if(next.mode==="fixed"&&next.fixedMultiplier!==null)setMult(next.fixedMultiplier);}
+ useEffect(()=>{
+  let active=true;
+  async function load(){
+   try{
+    const caps=openReviewCalendar(window.location.href,window.location.origin,window.sessionStorage,p=>window.history.replaceState(null,"",p));
+    const current={caps,client:createReviewBrowserCalendar(caps)};
+    const prior=reviewCalendarAttemptStarted(window.sessionStorage,caps);
+    if(!active)return;
+    session.current=current;setStarted(prior);
+    if(prior){try{const value=await current.client.status();if(active)setAttempt(value);}catch{if(active)setFailed(true);}}
+    const value=await current.client.inventory();if(active)updateInventory(value);
+   }catch{if(active)setFailed(true);}
+   finally{if(active){lock.current=false;setBusy(false);}}
+  }
+  void load();return()=>{active=false;session.current=null;lock.current=true;};
+ },[]);
+ async function action(fn:(s:Session)=>Promise<void>){
+  const current=session.current;if(lock.current||!current)return;
+  lock.current=true;setBusy(true);setFailed(false);
+  try{await fn(current);}catch{setFailed(true);}finally{lock.current=false;setBusy(false);}
+ }
+ function reserve(){
+  void action(async s=>{
+   if(started||!inventory||!days.length||days.some(d=>inventory.days[d-1]?.state!=="AVAILABLE"))throw Error();
+   markReviewCalendarAttemptStarted(window.sessionStorage,s.caps);
+   setStarted(true);
+   // No real donor entry in the four-player pilot. The invalid TLD cannot
+   // receive mail; Stripe TEST email/receipt behaviour needs acceptance.
+   const value=await s.client.reserve({days,multiplier:mult,supporterName:"Synthetic TEST donor",supporterEmail:"synthetic@example.invalid"});
+   setAttempt({status:value.status,days:value.days,multiplier:value.multiplier,totalCents:value.totalCents});
+   updateInventory(await s.client.inventory());
+  });
+ }
+ function refresh(){
+  void action(async s=>{
+   const prior=reviewCalendarAttemptStarted(window.sessionStorage,s.caps);
+   setStarted(prior);
+   if(prior){
+    // Never retain a stale success/held state when reconciliation fails.
+    setAttempt(null);
+    try{setAttempt(await s.client.status());}catch{setFailed(true);}
+   }
+   updateInventory(await s.client.inventory());
+  });
+ }
+ function checkout(){
+  void action(async s=>{
+   // Re-read committed state; never rely on a stale UI or a return query.
+   setAttempt(null);
+   const value=await s.client.status();setAttempt(value);
+   if(value.status!=="HELD"&&value.status!=="CHECKOUT_PENDING")return;
+   const next=await s.client.checkout();
+   setAttempt(null);
+   window.location.assign(next.url);
+  });
+ }
+ const status=attempt?{HELD:t.held,CHECKOUT_PENDING:t.pending,PAID:t.paid,REFUNDED:t.refunded,EXPIRED:t.expired,CANCELLED:t.cancelled}[attempt.status]:null;
+ const canSelect=!!inventory&&!started&&!busy&&!failed;
+ return <main lang={lang} className="min-h-screen bg-canvas p-3 sm:p-4"><div className="mx-auto max-w-4xl space-y-3">
+  <header className="flex items-center justify-between gap-2"><div><p className="text-xs font-semibold text-brand-700">Aspire South</p><h1 className="text-xl font-bold text-ink">{t.title}</h1></div><button type="button" className="min-h-11 rounded-control border px-3" onClick={()=>setLang(lang==="en"?"es":"en")}>{t.language}</button></header>
+  <p className="rounded-control border border-amber-300 bg-amber-50 p-2 text-sm font-semibold text-amber-950">{t.test}</p>
+  {busy&&!inventory&&<p role="status">{t.loading}</p>}
+  {inventory&&<section className="rounded-card border border-line bg-surface p-3"><p>{t.funded}: {inventory.sponsoredDayCount}/31</p><progress className="w-full" max={31} value={inventory.sponsoredDayCount} aria-label={t.funded}/><p>{t.gross}: <strong>{money(inventory.grossPaidTotalCents)}</strong></p></section>}
+  {inventory&&<section className="rounded-card border border-line bg-surface p-3"><h2 className="font-bold">{t.choose}</h2><div className="mt-2 grid grid-cols-5 gap-1 min-[360px]:grid-cols-6 min-[390px]:grid-cols-7 sm:gap-2">
+   {inventory.days.map(d=><button key={d.day} type="button" disabled={!canSelect||d.state!=="AVAILABLE"} aria-pressed={days.includes(d.day)} aria-label={d.day+" "+(d.state==="AVAILABLE"?t.available:t.blocked)+" "+money(d.day*100)} className={"min-h-11 rounded-card border p-1 sm:min-h-14 "+(days.includes(d.day)?"bg-brand-700 text-white":d.state==="PAID"?"bg-emerald-50":"bg-surface")} onClick={()=>setDays(prev=>prev.includes(d.day)?prev.filter(x=>x!==d.day):[...prev,d.day].sort((a,b)=>a-b))}><span className="block font-bold">{d.day}</span><span className="text-xs">{money(d.day*100)}</span></button>)}
+  </div></section>}
+  {inventory&&!started&&<section className="rounded-card border border-line bg-surface p-3"><h2>{t.impact}</h2><div className="grid grid-cols-5 gap-1">{[1,2,3,4,5].map(m=><button type="button" key={m} disabled={!canSelect||(inventory.mode==="fixed"&&m!==inventory.fixedMultiplier)} aria-pressed={mult===m} className="min-h-11 rounded-control border" onClick={()=>setMult(m)}>{m}×</button>)}</div><p className="my-2 font-bold">{t.total}: {money(days.reduce((a,b)=>a+b,0)*100*mult)}</p><button type="button" disabled={!canSelect||!days.length} className="min-h-11 rounded-control bg-brand-700 px-4 text-white disabled:opacity-50" onClick={reserve}>{t.reserve}</button></section>}
+  <section aria-live="polite" className="space-y-2">{status&&<p className="font-bold">{status} · {money(attempt!.totalCents)}</p>}{failed&&<p role="alert">{t.failed}</p>}{started&&!status&&!failed&&<p>{t.pending}</p>}
+  {attempt&&(attempt.status==="HELD"||attempt.status==="CHECKOUT_PENDING")&&<button type="button" disabled={busy||failed} className="min-h-11 rounded-control bg-brand-700 px-4 text-white" onClick={checkout}>{t.checkout}</button>}
+  <button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-4" onClick={refresh}>{t.refresh}</button>{started&&<p className="text-xs text-muted">{t.support}</p>}</section>
+ </div></main>;
+}

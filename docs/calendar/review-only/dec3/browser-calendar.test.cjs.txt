@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar}=require('./compiled/stripe-test-browser-calendar.js');
+const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted}=require('./compiled/stripe-test-browser-calendar.js');
 const {newCalendarCapability}=require('./compiled/stripe-test-donor-boundary.js');
 const origin='https://synthetic.example',route='/calendar/aspire-south',link=newCalendarCapability('link'),attempt=newCalendarCapability('attempt');
 const selection={days:[31,1],multiplier:5,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
@@ -96,4 +96,21 @@ test('return reconciliation reads exact committed attempt without resetting or s
  v.totalCents=1;await assert.rejects(c.status());
  assert(calls.every(([p,b])=>p==='/api/calendar/test/status'&&JSON.stringify(b)===JSON.stringify({link,attempt})));
  await assert.rejects(createReviewBrowserCalendar({link,attempt},async()=>reply({error:'unavailable'},503)).status());
+});
+
+test('persisted attempt marker survives reload; legacy scope is ambiguous and cross-scope writes fail',()=>{
+ const tab=store(),caps=openReviewCalendar(origin+route+'#'+link,origin,tab,()=>{},()=>attempt);
+ assert.equal(reviewCalendarAttemptStarted(tab,caps),false);
+ markReviewCalendarAttemptStarted(tab,caps);
+ const reload=openReviewCalendar(origin+route,origin,tab,()=>{});
+ assert.equal(reviewCalendarAttemptStarted(tab,reload),true);
+ assert.throws(()=>markReviewCalendarAttemptStarted(tab,{link:newCalendarCapability('link'),attempt}));
+ tab.setItem('aspire-south-test-return-v1',JSON.stringify({link,attempt}));
+ assert.equal(reviewCalendarAttemptStarted(tab,caps),true);
+});
+test('blocked or silently discarded marker write fails before a caller may reserve',()=>{
+ const tab=store(),caps=openReviewCalendar(origin+route+'#'+link,origin,tab,()=>{},()=>attempt);
+ assert.throws(()=>markReviewCalendarAttemptStarted({...tab,setItem:()=>{}},caps));
+ assert.throws(()=>markReviewCalendarAttemptStarted({...tab,setItem:()=>{throw Error('blocked');}},caps));
+ assert.equal(reviewCalendarAttemptStarted(tab,caps),false);
 });

@@ -73,12 +73,16 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([inventoryTestName,inventoryTest]);
     const browserName='candidate/lib/calendar/stripe-test-browser-calendar.ts';
     const browser=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-browser-calendar.ts.txt'));
-    if(sha(browser)!=='3bf21d5e4c6706bebe553bd213f1dc6bf7e4d223f8f5d6fd0d89b1fa3f115ed7'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
+    if(sha(browser)!=='5100f94626547852b9b1a9b1036057c53180117d596ee31bfb950aebcc664668'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
     entries.push([browserName,browser]);
     const browserTestName='browser-calendar.test.cjs';
     const browserTest=fs.readFileSync(path.join(path.dirname(manifestPath),browserTestName+'.txt'));
-    if(sha(browserTest)!=='c6bc4ce96f09727370f03741fdcb031dc718b6acc76030c1d897f904b35c52ed'||entries.some(e=>e[0]===browserTestName))throw Error('Browser transport test checksum or layout mismatch');
+    if(sha(browserTest)!=='c8524f4453322cda93d904184e121108eae1eb50c2b011adb140f77212ea5b9f'||entries.some(e=>e[0]===browserTestName))throw Error('Browser transport test checksum or layout mismatch');
     entries.push([browserTestName,browserTest]);
+    const viewName='candidate/components/calendar/aspire-south-test-calendar.tsx';
+    const view=fs.readFileSync(path.join(path.dirname(manifestPath),'aspire-south-test-calendar.tsx.txt'));
+    if(sha(view)!=='50a6925074fc4eca8854c6f3021b9193060bfed94f63c5a21b6a0e2cd5728ecb'||entries.some(e=>e[0]===viewName))throw Error('React donor view checksum or layout mismatch');
+    entries.push([viewName,view]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
     if (sha(settlementSource) !== 'ec247990237b73411ccfd264aa5742f442ad4605e6a0b23f64c5a4901fa6ca30' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
