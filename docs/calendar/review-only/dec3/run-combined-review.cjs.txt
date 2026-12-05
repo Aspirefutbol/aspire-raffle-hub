@@ -73,7 +73,7 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([inventoryTestName,inventoryTest]);
     const browserName='candidate/lib/calendar/stripe-test-browser-calendar.ts';
     const browser=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-browser-calendar.ts.txt'));
-    if(sha(browser)!=='d85d8efc68929df016713fffbd3848fca9eed312dd1fc5bc31f06d810cf62e2f'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
+    if(sha(browser)!=='46510569f1c7d4cf5996bfd6f4df11fc2fffa8b2e6720a5734ec50d6d489b471'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
     entries.push([browserName,browser]);
     const browserTestName='browser-calendar.test.cjs';
     const browserTest=fs.readFileSync(path.join(path.dirname(manifestPath),browserTestName+'.txt'));

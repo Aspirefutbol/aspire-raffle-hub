@@ -143,7 +143,9 @@ export function createReviewBrowserCalendar(caps:Caps,request:typeof fetch=globa
    locked=s;
    const r=await post('reserve',{selection:s});
    if(!exact(r,['status','days','multiplier','totalCents','expiresAt','replayed'])||!(r.status==='HELD'||r.status==='CHECKOUT_PENDING')||!Array.isArray(r.days)||r.days.length!==s.days.length||!s.days.every((d,i)=>d===(r.days as unknown[])[i])||r.multiplier!==s.multiplier||r.totalCents!==s.days.reduce((a,b)=>a+b,0)*100*s.multiplier||typeof r.expiresAt!=='string'||!Number.isFinite(Date.parse(r.expiresAt))||typeof r.replayed!=='boolean')throw bad();
-   return {status:r.status,days:s.days,multiplier:s.multiplier,totalCents:r.totalCents,expiresAt:r.expiresAt,replayed:r.replayed};
+   // Preserve the validated status union across the async public client boundary.
+   const status: 'HELD'|'CHECKOUT_PENDING'=r.status;
+   return {status,days:s.days,multiplier:s.multiplier,totalCents:r.totalCents,expiresAt:r.expiresAt,replayed:r.replayed};
   },
   // After reload the same attempt can reconcile checkout without reconstructing
   // PII. Never automatically redirect; UI must explicitly choose navigation.
