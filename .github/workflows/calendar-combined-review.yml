@@ -120,7 +120,7 @@ jobs:
           env -i PATH="$PATH" HOME="$audit_dir" npm audit --package-lock-only --omit=dev --audit-level=high --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$audit_dir/user.npmrc" --globalconfig="$audit_dir/global.npmrc" > report.json 2> audit.stderr
           audit_rc=$?
           set -e
-          # Report counts, not raw advisory responses or diagnostics. Invalid or
+          # Report counts and sanitized public advisory identities, not raw responses. Invalid or
           # unavailable reports fail closed; low/moderate findings are visible
           # but the existing repository high/critical gate is preserved.
           node - "$audit_rc" <<'NODE'
@@ -134,6 +134,62 @@ jobs:
              !Number.isSafeInteger(report.metadata?.dependencies?.prod) || report.metadata.dependencies.prod<1)
             throw Error('Dependency audit report invalid');
           console.log(JSON.stringify({scope:'repository production lock; not installed runtime',productionDependencies:report.metadata.dependencies.prod,...Object.fromEntries(keys.map(k=>[k,v[k]]))}));
+          // Emit only validated public advisory IDs and locked coordinates.
+          // Never emit arbitrary registry text, titles, ranges or diagnostics.
+          const graph=JSON.parse(fs.readFileSync('package-lock.json','utf8')).packages;
+          function advisorySummary(records,graph,counts) {
+            if(!records || typeof records!=='object' || Array.isArray(records) ||
+               Object.keys(records).length!==counts.total) throw Error('Unexpected audit inventory');
+            const namePattern=/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+            const versionPattern=/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/;
+            const pathMatches=(p,n)=>p==='node_modules/'+n || p.endsWith('/node_modules/'+n);
+            const known=n=>typeof n==='string' && namePattern.test(n) &&
+              Object.keys(graph).some(p=>p.startsWith('node_modules/')&&pathMatches(p,n));
+            const observed={info:0,low:0,moderate:0,high:0,critical:0};
+            const details=[];
+            for(const [name,entry] of Object.entries(records)) {
+              if(!known(name)||entry?.name!==name||!Object.hasOwn(observed,entry.severity)||
+                 typeof entry.isDirect!=='boolean'||!Array.isArray(entry.via)||
+                 !Array.isArray(entry.nodes)||!entry.nodes.length||
+                 entry.nodes.some(p=>typeof p!=='string'||!Object.hasOwn(graph,p)||
+                   !pathMatches(p,name)||!versionPattern.test(graph[p].version||''))) throw Error('Unexpected audit entry');
+              observed[entry.severity]++;
+              const advisoryIds=[], upstream=[];
+              for(const via of entry.via) {
+                if(typeof via==='string'){
+                  if(!known(via))throw Error('Unexpected upstream package');
+                  upstream.push(via);continue;
+                }
+                if(!via||typeof via!=='object'||!Number.isSafeInteger(via.source)||via.source<1)
+                  throw Error('Unexpected advisory identity');
+                const ghsa=typeof via.url==='string' ?
+                  /^https:\/\/github\.com\/advisories\/(GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4})$/.exec(via.url)?.[1] : undefined;
+                advisoryIds.push({npmSource:via.source,...(ghsa?{ghsa}:{})});
+              }
+              let fix=entry.fixAvailable===true?'available':entry.fixAvailable===false?'unavailable':'unconfirmed';
+              const f=entry.fixAvailable;
+              if(f&&typeof f==='object'&&known(f.name)&&typeof f.version==='string'&&
+                 versionPattern.test(f.version)&&typeof f.isSemVerMajor==='boolean')
+                fix={package:f.name,version:f.version,major:f.isSemVerMajor};
+              details.push({package:name,severity:entry.severity,direct:entry.isDirect,
+                affectedLockedVersions:[...new Set(entry.nodes.map(p=>graph[p].version))].sort(),
+                advisoryIds,upstream:[...new Set(upstream)].sort(),fix});
+            }
+            if(Object.keys(observed).some(k=>observed[k]!==counts[k]))throw Error('Audit severity inventory mismatch');
+            return details;
+          }
+          const fixtureGraph={'node_modules/example':{version:'1.2.3'}};
+          const fixtureCounts={info:0,low:0,moderate:1,high:0,critical:0,total:1};
+          const fixture={example:{name:'example',severity:'moderate',isDirect:true,
+            nodes:['node_modules/example'],via:[{source:123,title:'do-not-emit-title',
+            url:'https://example.invalid/do-not-emit-url'}],fixAvailable:{name:'example',version:'1.2.4',isSemVerMajor:false}}};
+          const trial=JSON.stringify(advisorySummary(fixture,fixtureGraph,fixtureCounts));
+          if(!trial.includes('"npmSource":123')||!trial.includes('"version":"1.2.4"')||
+             trial.includes('do-not-emit'))throw Error('Audit detail self-check failed');
+          let denied=false;
+          try{advisorySummary({...fixture,unexpected:fixture.example},fixtureGraph,fixtureCounts)}catch{denied=true}
+          if(!denied)throw Error('Audit detail rejection self-check failed');
+          console.log(JSON.stringify({scope:'sanitized public advisory identities',findings:advisorySummary(report.vulnerabilities,graph,v)}));
           if(Number(process.argv[2])!==0 || v.high!==0 || v.critical!==0) throw Error('Dependency audit gate not passed');
           NODE
       - name: Remove compiler scratch
