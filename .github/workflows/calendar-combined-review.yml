@@ -558,6 +558,30 @@ jobs:
             }
           }finally{fs.rmSync(dir,{recursive:true,force:true});}
           NODE
+          # Use strict null narrowing, as in the application's TypeScript config.
+          # Next's generated default is non-strict and fails the reviewed
+          # unknown/null parser. Keep build-time typechecking enabled.
+          cat > tsconfig.json <<'JSON'
+          {
+            "compilerOptions": {
+              "target": "ES2022",
+              "lib": ["dom", "dom.iterable", "esnext"],
+              "allowJs": false,
+              "skipLibCheck": true,
+              "strict": true,
+              "noEmit": true,
+              "esModuleInterop": true,
+              "module": "esnext",
+              "moduleResolution": "bundler",
+              "resolveJsonModule": true,
+              "isolatedModules": true,
+              "jsx": "react-jsx",
+              "plugins": [{"name": "next"}]
+            },
+            "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
+            "exclude": ["node_modules"]
+          }
+          JSON
           mkdir -p app/calendar/aspire-south
           # Disposable test fixture for the existing route, not a second product.
           # The real layout, session proxy, Netlify and real origin are not copied.
