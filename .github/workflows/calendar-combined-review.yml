@@ -283,6 +283,95 @@ jobs:
           if(Number(process.argv[2])!==0||v.moderate||v.high||v.critical||Object.hasOwn(r.vulnerabilities||{},'next'))
             throw Error('Proposed remediation has not cleared the gate');
           NODE
+      - name: Resolve and audit proposed PostgreSQL runtime dependency (scratch only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$REVIEW_SCRATCH/next-remediation"
+          trial="$REVIEW_SCRATCH/pg-remediation"
+          mkdir "$trial"
+          node - "$baseline" "$trial" <<'NODE'
+          const fs=require('node:fs');
+          const path=require('node:path');
+          const [src,dst]=process.argv.slice(2);
+          const pkg=JSON.parse(fs.readFileSync(path.join(src,'package.json'),'utf8'));
+          const lock=JSON.parse(fs.readFileSync(path.join(src,'package-lock.json'),'utf8'));
+          if(pkg.dependencies.next!=='16.5.0'||lock.packages?.['node_modules/next']?.version!=='16.5.0'||
+             Object.hasOwn(pkg.dependencies,'pg')||Object.hasOwn(lock.packages,'node_modules/pg'))
+            throw Error('Unexpected PostgreSQL trial baseline');
+          // Exact proposed public node-postgres version; no runtime activation.
+          pkg.dependencies.pg='8.23.1';
+          fs.writeFileSync(path.join(dst,'package.json'),JSON.stringify(pkg));
+          fs.writeFileSync(path.join(dst,'package-lock.json'),JSON.stringify(lock));
+          for(const name of ['user.npmrc','global.npmrc'])fs.writeFileSync(path.join(dst,name),'');
+          NODE
+          cd "$trial"
+          if ! env -i PATH="$PATH" HOME="$trial" npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > resolve.stdout 2> resolve.stderr; then
+            echo 'Proposed pg lock resolution failed; repository lock remains unchanged.'
+            exit 1
+          fi
+          node - "$baseline" <<'NODE'
+          const fs=require('node:fs');
+          const crypto=require('node:crypto');
+          const old=JSON.parse(fs.readFileSync(process.argv[2]+'/package-lock.json','utf8'));
+          const raw=fs.readFileSync('package-lock.json');
+          const lock=JSON.parse(raw);
+          const root=lock.packages?.[''];
+          const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));
+          const same=(a,b)=>JSON.stringify(Object.entries(a||{}).sort())===JSON.stringify(Object.entries(b||{}).sort());
+          const driver=lock.packages?.['node_modules/pg'];
+          if(lock.lockfileVersion!==3||root?.name!==pkg.name||root.version!==pkg.version||
+             !same(root.dependencies,{...old.packages[''].dependencies,pg:'8.23.1'})||
+             !same(root.dependencies,pkg.dependencies)||!same(root.devDependencies,old.packages[''].devDependencies)||
+             !same(root.optionalDependencies,old.packages[''].optionalDependencies)||
+             driver?.version!=='8.23.1'||driver.dev===true||driver.link||driver.hasInstallScript||
+             lock.packages['node_modules/next']?.version!=='16.5.0')
+            throw Error('Unexpected integrated root or driver');
+          const entries=[];
+          for(const [key,entry] of Object.entries(lock.packages)){
+            if(!key)continue;
+            if(!key.startsWith('node_modules/')||entry.link||
+               !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(entry.version||''))
+              throw Error('Unexpected resolved package');
+            if(!entry.resolved&&entry.inBundle&&entry.dev&&entry.optional)continue;
+            const url=new URL(entry.resolved);
+            if(url.origin!=='https://registry.npmjs.org'||url.username||url.password||url.search||url.hash||
+               !/^sha(?:512|1)-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity||''))
+              throw Error('Unexpected registry or integrity');
+            if(!old.packages[key])entries.push([key,entry.version]);
+          }
+          // Do not silently permit churn to existing resolved packages.
+          const changed=Object.keys(old.packages).filter(k=>k&&(!lock.packages[k]||
+            old.packages[k].version!==lock.packages[k].version||
+            old.packages[k].resolved!==lock.packages[k].resolved||
+            old.packages[k].integrity!==lock.packages[k].integrity));
+          if(changed.length||fs.existsSync('node_modules'))throw Error('Unexpected baseline package change or extraction');
+          const names=entries.map(([key,version])=>{
+            if(!/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(key))throw Error('Unexpected dependency path');
+            return {path:key,version};
+          });
+          console.log(JSON.stringify({scope:'scratch integrated Next and pg lock',next:'16.5.0',pg:driver.version,
+            lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),added:names,existingCoordinateChanges:changed.length}));
+          NODE
+          set +e
+          env -i PATH="$PATH" HOME="$trial" npm audit --package-lock-only --omit=dev --audit-level=moderate --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > report.json 2> audit.stderr
+          rc=$?
+          set -e
+          node - "$rc" <<'NODE'
+          const fs=require('node:fs');
+          let r;try{r=JSON.parse(fs.readFileSync('report.json','utf8'))}catch{throw Error('Integrated dependency audit unavailable')}
+          const v=r.metadata?.vulnerabilities;
+          const keys=['info','low','moderate','high','critical','total'];
+          if(r.error||r.auditReportVersion!==2||!v||keys.some(k=>!Number.isSafeInteger(v[k])||v[k]<0)||
+             v.total!==keys.slice(0,-1).reduce((s,k)=>s+v[k],0)||
+             !Number.isSafeInteger(r.metadata?.dependencies?.prod)||r.metadata.dependencies.prod<1)
+            throw Error('Invalid integrated audit report');
+          console.log(JSON.stringify({scope:'proposed integrated production lock only',productionDependencies:r.metadata.dependencies.prod,
+            ...Object.fromEntries(keys.map(k=>[k,v[k]])),pgReported:Object.hasOwn(r.vulnerabilities||{},'pg')}));
+          if(Number(process.argv[2])!==0||v.moderate||v.high||v.critical||
+             Object.hasOwn(r.vulnerabilities||{},'pg')||Object.hasOwn(r.vulnerabilities||{},'next'))
+            throw Error('Proposed integrated dependency gate not passed');
+          NODE
       - name: Remove compiler scratch
         if: always()
         shell: bash
