@@ -83,6 +83,16 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     const view=fs.readFileSync(path.join(path.dirname(manifestPath),'aspire-south-test-calendar.tsx.txt'));
     if(sha(view)!=='52e922e8b6b4556847727f6f022687c13e4f7e97810a22df6656a65d93032ce6'||entries.some(e=>e[0]===viewName))throw Error('React donor view checksum or layout mismatch');
     entries.push([viewName,view]);
+    // Exact server page admission and render adapter; still inert review text.
+    const pageSidecar0=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-page-gate.ts.txt'));
+    if(sha(pageSidecar0)!=='97af9471f251449865053aeb54bc61fda4a0f435c47252327e2039f4f38a0269'||entries.some(e=>e[0]==='candidate/lib/calendar/stripe-test-page-gate.ts'))throw Error('Page admission sidecar checksum or layout mismatch');
+    entries.push(['candidate/lib/calendar/stripe-test-page-gate.ts',pageSidecar0]);
+    const pageSidecar1=fs.readFileSync(path.join(path.dirname(manifestPath),'page-gate.test.cjs.txt'));
+    if(sha(pageSidecar1)!=='2bde7141bbfbea2764e0dd6d5d8e16de161256db59d3faa0402ff62ee2269982'||entries.some(e=>e[0]==='page-gate.test.cjs'))throw Error('Page admission sidecar checksum or layout mismatch');
+    entries.push(['page-gate.test.cjs',pageSidecar1]);
+    const pageSidecar2=fs.readFileSync(path.join(path.dirname(manifestPath),'aspire-south-test-entry.tsx.txt'));
+    if(sha(pageSidecar2)!=='53f4e25aef6806b771c2c33edd65da47d629495d73a429fcae3626390094863a'||entries.some(e=>e[0]==='candidate/components/calendar/aspire-south-test-entry.tsx'))throw Error('Page admission sidecar checksum or layout mismatch');
+    entries.push(['candidate/components/calendar/aspire-south-test-entry.tsx',pageSidecar2]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));
     if (sha(settlementSource) !== 'ec247990237b73411ccfd264aa5742f442ad4605e6a0b23f64c5a4901fa6ca30' || entries.some(e=>e[0]===settlementName)) throw Error('Settlement pool source checksum or layout mismatch');
@@ -189,7 +199,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     if(expected===EXPECTED){
       const view='candidate/components/calendar/aspire-south-test-calendar.tsx';
       if(!entries.some(e=>e[0]===view)||!fs.existsSync(path.join(types,'react','index.d.ts')))throw Error('Missing exact React view or real @types/react declarations');
-      const viewCompile=child([tsc,'--strict','--noEmit','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node,react','--typeRoots',types,'--baseUrl',path.dirname(types),'--jsx','react-jsx',view,...sources]);
+      const viewCompile=child([tsc,'--strict','--noEmit','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node,react','--typeRoots',types,'--baseUrl',path.dirname(types),'--jsx','react-jsx',view,'candidate/components/calendar/aspire-south-test-entry.tsx',...sources]);
       if(viewCompile.error||viewCompile.status!==0)return {status:'REACT_TYPECHECK_FAILED',sources:sources.length,tests:tests.length,reactViewTypechecked:false,sqlExecuted:false};
       reactViewTypechecked=true;
     }

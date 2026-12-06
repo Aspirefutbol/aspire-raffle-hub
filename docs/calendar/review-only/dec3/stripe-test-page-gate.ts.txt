@@ -1,0 +1,66 @@
+// REVIEW ONLY. Server admission proposal for the existing Aspire South page.
+// No route, middleware, environment reads, deployment or approval is activated.
+// The caller must obtain BOTH pins and observed identity from independently
+// reviewed server/platform configuration, never from request headers/query.
+// A matching pin is an identity check, not independent security approval.
+import {randomBytes} from 'node:crypto';
+export const reviewCalendarPagePath='/calendar/aspire-south';
+type Identity={siteId:string;deployId:string;commitSha:string};
+type Pin=Identity&{origin:string};
+const unavailable=()=>Error('TEST calendar unavailable.');
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const deploy=/^[0-9a-f]{24}$/;
+const commit=/^[0-9a-f]{40}$/;
+function validIdentity(v:Identity){
+ return !!v&&typeof v.siteId==='string'&&uuid.test(v.siteId)&&
+ typeof v.deployId==='string'&&deploy.test(v.deployId)&&
+ typeof v.commitSha==='string'&&commit.test(v.commitSha);
+}
+function approvedOrigin(value:string){
+ if(typeof value!=='string')throw unavailable();
+ const u=new URL(value);
+ if(u.protocol!=='https:'||u.origin!==value||u.username||u.password)throw unavailable();
+ return u.origin;
+}
+// Snapshot the explicit trusted pin at construction; no host-derived defaults.
+// The observed identity must be resolved independently for the actual deployment.
+// Reject the legacy preview/family query and never fall back to a public view.
+export function createReviewCalendarPageGate(pin:Pin,observed:Identity){
+ if(!validIdentity(pin)||!validIdentity(observed)||pin.siteId!==observed.siteId||
+ pin.deployId!==observed.deployId||pin.commitSha!==observed.commitSha)throw unavailable();
+ const origin=approvedOrigin(pin.origin);
+ return (request:Request)=>{
+  const u=new URL(request.url);
+  if(request.method!=='GET'||u.origin!==origin||u.username||u.password||
+  u.pathname!==reviewCalendarPagePath||u.hash||
+  !['','?checkout=verifying','?checkout=cancelled'].includes(u.search))throw unavailable();
+  // Server-generated per-response nonce; never accept a client nonce.
+  const nonce=randomBytes(24).toString('base64');
+  const csp=[
+   "default-src 'none'",
+   "script-src 'self' 'nonce-"+nonce+"' 'strict-dynamic'",
+   "style-src 'self' 'nonce-"+nonce+"'",
+   "img-src 'self' data:",
+   "font-src 'self'",
+   "connect-src 'self'",
+   "object-src 'none'","base-uri 'none'","frame-ancestors 'none'",
+   "frame-src 'none'","form-action 'none'","worker-src 'none'"
+  ].join('; ');
+  return {
+   props:{expectedOrigin:origin,initialLanguage:'en' as const},
+   // Must be applied on the actual HTML response, including no-store error
+   // responses. Next must consume the same fresh CSP/nonce during dynamic SSR
+   // (not static rendering). No analytics, third-party scripts or prefetch.
+   responseHeaders:{
+    'content-security-policy':csp,'cache-control':'private, no-store, max-age=0',
+    'referrer-policy':'no-referrer','x-content-type-options':'nosniff',
+    'x-frame-options':'DENY','x-robots-tag':'noindex, nofollow, noarchive',
+    'permissions-policy':'camera=(), microphone=(), geolocation=()'
+   },
+   // Replace, do not trust or append any inbound values of these headers.
+   // Actual middleware/framework forwarding and CSP compatibility are separate
+   // approval-gated runtime tests; these values alone do not install headers.
+   renderHeaders:{'content-security-policy':csp,'x-nonce':nonce}
+  };
+ };
+}

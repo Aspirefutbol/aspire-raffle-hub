@@ -1,0 +1,11 @@
+// REVIEW ONLY: server-side rendering adapter for the existing Aspire South
+// route, not a Next page registration. The actual route must obtain a trusted
+// admission plan, forward its server nonce to dynamic Next SSR and attach the
+// response headers before rendering. Failure must return a generic no-store
+// error, never the old family or donor preview. Never use this on production.
+import {AspireSouthTestCalendar} from './aspire-south-test-calendar';
+import type {createReviewCalendarPageGate} from '../../lib/calendar/stripe-test-page-gate';
+type Admission=ReturnType<ReturnType<typeof createReviewCalendarPageGate>>;
+export function renderReviewCalendarPage(admission:Admission){
+ return <AspireSouthTestCalendar {...admission.props}/>;
+}

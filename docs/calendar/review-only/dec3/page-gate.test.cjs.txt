@@ -1,0 +1,41 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict');
+const {createReviewCalendarPageGate,reviewCalendarPagePath}=require('./compiled/stripe-test-page-gate.js');
+const identity={siteId:'00000000-0000-4000-8000-000000000001',deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
+const origin='https://synthetic.example.invalid';
+const pin={...identity,origin};
+test('page gate binds exact site, deploy, commit and independently pinned origin',()=>{
+ for(const observed of [{...identity,siteId:'00000000-0000-4000-8000-000000000002'},{...identity,deployId:'c'.repeat(24)},{...identity,commitSha:'d'.repeat(40)},null]){
+  assert.throws(()=>createReviewCalendarPageGate(pin,observed));
+ }
+ for(const badOrigin of ['http://synthetic.example.invalid',origin+'/',origin+'/path',origin+'?x=1','https://user@synthetic.example.invalid','https://SYNTHETIC.example.invalid']){
+  assert.throws(()=>createReviewCalendarPageGate({...pin,origin:badOrigin},identity));
+ }
+ const mutable={...pin},gate=createReviewCalendarPageGate(mutable,identity);
+ mutable.origin='https://other.example.invalid';
+ assert.equal(gate(new Request(origin+reviewCalendarPagePath)).props.expectedOrigin,origin);
+});
+test('page admission allows only canonical donor and Stripe return paths, never preview/family fallback',()=>{
+ const gate=createReviewCalendarPageGate(pin,identity);
+ for(const suffix of ['', '?checkout=verifying','?checkout=cancelled']){
+  assert.deepEqual(gate(new Request(origin+reviewCalendarPagePath+suffix)).props,{expectedOrigin:origin,initialLanguage:'en'});
+ }
+ for(const suffix of ['/','?view=family','?lang=es','?checkout=paid','?checkout=verifying&x=1','?checkout=verifying&checkout=cancelled','#fragment','?link=synthetic']){
+  assert.throws(()=>gate(new Request(origin+reviewCalendarPagePath+suffix)));
+ }
+ assert.throws(()=>gate(new Request('https://other.example.invalid'+reviewCalendarPagePath,{headers:{host:'synthetic.example.invalid','x-forwarded-host':'synthetic.example.invalid'}})));
+ assert.throws(()=>gate(new Request(origin+reviewCalendarPagePath,{method:'POST'})));
+ assert.throws(()=>gate(new Request(origin+'/calendar/other')));
+});
+test('fresh response CSP nonce and privacy headers; no inbound nonce or external connect destination',()=>{
+ const gate=createReviewCalendarPageGate(pin,identity),req=new Request(origin+reviewCalendarPagePath,{headers:{'x-nonce':'attacker','content-security-policy':'default-src *'}});
+ const first=gate(req),second=gate(req),h=first.responseHeaders;
+ assert.match(first.renderHeaders['x-nonce'],/^[A-Za-z0-9+/]{32}$/);
+ assert.notEqual(first.renderHeaders['x-nonce'],second.renderHeaders['x-nonce']);
+ assert.equal(h['content-security-policy'],first.renderHeaders['content-security-policy']);
+ assert.ok(h['content-security-policy'].includes("'nonce-"+first.renderHeaders['x-nonce']+"'"));
+ for(const directive of ["default-src 'none'","connect-src 'self'","frame-ancestors 'none'","form-action 'none'"])assert.ok(h['content-security-policy'].includes(directive));
+ assert.doesNotMatch(h['content-security-policy'],/attacker|unsafe-inline|unsafe-eval|https:/);
+ assert.equal(h['referrer-policy'],'no-referrer');assert.match(h['cache-control'],/no-store/);
+ assert.equal(h['x-frame-options'],'DENY');assert.match(h['x-robots-tag'],/noindex/);
+});
