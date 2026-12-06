@@ -17,7 +17,7 @@ concurrency:
 jobs:
   exact-candidate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
@@ -372,6 +372,96 @@ jobs:
              Object.hasOwn(r.vulnerabilities||{},'pg')||Object.hasOwn(r.vulnerabilities||{},'next'))
             throw Error('Proposed integrated dependency gate not passed');
           NODE
+      - name: Exercise exact proposed PostgreSQL Pool bridge without connections
+        shell: bash
+        run: |
+          set -euo pipefail
+          trial="$REVIEW_SCRATCH/pg-remediation"
+          driver="$REVIEW_SCRATCH/pg-constructor"
+          mkdir "$driver"
+          node - "$trial" "$driver" <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+          const [trial,driver]=process.argv.slice(2);
+          const raw=fs.readFileSync(path.join(trial,'package-lock.json'));
+          if(crypto.createHash('sha256').update(raw).digest('hex')!=='8d3732e9b2c3d12735ea1d14459c3b67b420cefca363ce7091cced6197362ffc')
+            throw Error('Audited combined graph drift; review exact new lock first');
+          const graph=JSON.parse(raw).packages;
+          const versions={'pg':'8.23.1','pg-cloudflare':'1.4.1','pg-connection-string':'2.14.1','pg-int8':'1.0.1','pg-pool':'3.14.0','pg-protocol':'1.16.1','pg-types':'2.2.0','pgpass':'1.0.5','postgres-array':'2.0.0','postgres-bytea':'1.0.1','postgres-date':'1.0.7','postgres-interval':'1.2.0','split2':'4.2.0','xtend':'4.0.2'};
+          const pkg={name:'calendar-driver-constructor-review',version:'1.0.0',private:true,dependencies:{pg:versions.pg}};
+          const packages={'':{name:pkg.name,version:pkg.version,dependencies:pkg.dependencies}};
+          for(const [name,version] of Object.entries(versions)){
+            const entry=graph['node_modules/'+name];
+            if(!entry||entry.version!==version||entry.link||entry.hasInstallScript||entry.dev||
+              entry.resolved!=='https://registry.npmjs.org/'+name+'/-/'+name+'-'+version+'.tgz'||
+              !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity||''))
+              throw Error('Unapproved driver dependency');
+            for(const dep of Object.keys({...entry.dependencies,...entry.optionalDependencies}))
+              if(!Object.hasOwn(versions,dep))throw Error('Driver closure changed');
+            for(const dep of Object.keys(entry.peerDependencies||{}))
+              if(!Object.hasOwn(versions,dep)&&entry.peerDependenciesMeta?.[dep]?.optional!==true)
+                throw Error('Unexpected required peer');
+            packages['node_modules/'+name]=entry;
+          }
+          fs.writeFileSync(path.join(driver,'package.json'),JSON.stringify(pkg));
+          fs.writeFileSync(path.join(driver,'package-lock.json'),JSON.stringify({name:pkg.name,version:pkg.version,lockfileVersion:3,requires:true,packages}));
+          for(const n of ['user.npmrc','global.npmrc'])fs.writeFileSync(path.join(driver,n),'');
+          NODE
+          cd "$driver"
+          # Only the previously audited, integrity-pinned driver closure. No lifecycle
+          # scripts, no application installation, no credentials, no database.
+          env -i PATH="$PATH" HOME="$driver" npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$driver/user.npmrc" --globalconfig="$driver/global.npmrc" > install.stdout 2> install.stderr || { echo 'Driver-only installation failed'; exit 1; }
+          cat > probe.cjs <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),cp=require('node:child_process');
+          const [loader,manifest,compiler,types]=process.argv.slice(2);
+          async function main(){
+            const {dir,index}=require(loader).exportReview(manifest);
+            try{
+              assert.equal(index.files.length,67);
+              const root=path.join(process.cwd(),'exact-source');
+              const sources=[];
+              for(const record of index.files){
+                if(!record.name.startsWith('candidate/lib/calendar/')||!record.name.endsWith('.ts'))continue;
+                const target=path.join(root,record.name);
+                fs.mkdirSync(path.dirname(target),{recursive:true});
+                fs.copyFileSync(path.join(dir,record.exported),target,fs.constants.COPYFILE_EXCL);
+                sources.push(target);
+              }
+              assert.equal(sources.length,25);
+              const compiled=path.join(process.cwd(),'compiled');
+              const result=cp.spawnSync(process.execPath,[compiler,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir',path.join(root,'candidate/lib/calendar'),'--outDir',compiled,...sources],{stdio:'inherit',timeout:120000});
+              assert.equal(result.status,0);
+              const {Pool}=require('pg');
+              assert.equal(require('pg/package.json').version,'8.23.1');
+              const {createReviewPgFactory}=require(path.join(compiled,'stripe-test-calendar-composition.js'));
+              let native,attempts=0;
+              class ObservedPool extends Pool {
+                constructor(options){super(options);native=this;}
+                connect(){attempts++;throw Error('Network connection forbidden in constructor trial');}
+              }
+              const options={host:'synthetic.invalid',port:5432,database:'synthetic',user:'synthetic',password:'synthetic-only',ssl:{rejectUnauthorized:true,ca:'synthetic-only'},max:2,connectionTimeoutMillis:3000,idleTimeoutMillis:10000,statement_timeout:5000,lock_timeout:3000,idle_in_transaction_session_timeout:10000,options:'-c search_path=pg_catalog',application_name:'calendar-offline-constructor'};
+              const pool=createReviewPgFactory(ObservedPool)(options);
+              try{
+                assert.ok(native instanceof Pool);
+                assert.equal(native.options.max,2);
+                assert.equal(native.options.allowExitOnIdle,false);
+                assert.equal(native.options.ssl.rejectUnauthorized,true);
+                assert.equal(native.options.options,'-c search_path=pg_catalog -c statement_timeout=5000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=10000');
+                assert.equal(native.totalCount,0);
+                native.emit('error',new Error('synthetic idle pool fault'));
+                await assert.rejects(pool.connect(),/TEST calendar composition unavailable/);
+                assert.equal(attempts,0);
+              }finally{await pool.end();}
+              console.log(JSON.stringify({scope:'actual pg Pool constructor through exact candidate bridge; offline only',pg:'8.23.1',sourceCount:sources.length,networkConnectAttempts:attempts,poolClosed:true,sqlExecuted:false}));
+            }finally{fs.rmSync(dir,{recursive:true,force:true});}
+          }
+          main().catch(()=>{console.error('Offline driver constructor trial failed');process.exitCode=1});
+          NODE
+          node_bin="$(command -v node)"
+          sudo -n unshare --net --fork --setgid "$(id -g)" --setuid "$(id -u)" -- \
+            env -i PATH="$(dirname "$node_bin"):/usr/bin:/bin" HOME="$driver" TMPDIR="$driver" TZ=UTC \
+            "$node_bin" "$driver/probe.cjs" "$REVIEW_SCRATCH/run-combined-review.cjs" \
+            "$GITHUB_WORKSPACE/docs/calendar/review-only/dec3/combined-source-candidate.json" \
+            "$REVIEW_SCRATCH/node_modules/typescript/bin/tsc" "$REVIEW_SCRATCH/node_modules/@types"
       - name: Remove compiler scratch
         if: always()
         shell: bash
