@@ -547,7 +547,8 @@ jobs:
           const {dir,index}=require(loader).exportReview(manifest);
           const wanted=index.files.filter(r=>r.name.startsWith('candidate/lib/calendar/')&&r.name.endsWith('.ts')).map(r=>r.name);
           assert.equal(wanted.length,25);
-          wanted.push('candidate/components/calendar/aspire-south-test-calendar.tsx');
+          wanted.push('candidate/components/calendar/aspire-south-test-calendar.tsx',
+            'candidate/components/calendar/aspire-south-test-entry.tsx');
           try{
             for(const name of wanted){
               const record=index.files.find(r=>r.name===name);
@@ -558,30 +559,20 @@ jobs:
             }
           }finally{fs.rmSync(dir,{recursive:true,force:true});}
           NODE
-          # Use strict null narrowing, as in the application's TypeScript config.
-          # Next's generated default is non-strict and fails the reviewed
-          # unknown/null parser. Keep build-time typechecking enabled.
-          cat > tsconfig.json <<'JSON'
-          {
-            "compilerOptions": {
-              "target": "ES2022",
-              "lib": ["dom", "dom.iterable", "esnext"],
-              "allowJs": false,
-              "skipLibCheck": true,
-              "strict": true,
-              "noEmit": true,
-              "esModuleInterop": true,
-              "module": "esnext",
-              "moduleResolution": "bundler",
-              "resolveJsonModule": true,
-              "isolatedModules": true,
-              "jsx": "react-jsx",
-              "plugins": [{"name": "next"}]
-            },
-            "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts", ".next/dev/types/**/*.ts"],
-            "exclude": ["node_modules"]
-          }
-          JSON
+          # Compile the exact candidate with the actual application's compiler
+          # options, including noUncheckedIndexedAccess. Keep the disposable
+          # fixture isolated and preserve Next build-time type checking.
+          node - "$GITHUB_WORKSPACE/tsconfig.json" <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          const raw=fs.readFileSync(process.argv[2]);
+          const config=JSON.parse(raw);
+          assert.equal(config.compilerOptions.strict,true);
+          assert.equal(config.compilerOptions.noUncheckedIndexedAccess,true);
+          assert.equal(config.compilerOptions.noEmit,true);
+          assert.equal(config.compilerOptions.moduleResolution,'bundler');
+          assert.ok(!config.extends&&!config.references,'Unexpected external compiler configuration');
+          fs.writeFileSync('tsconfig.json',raw,{flag:'wx'});
+          NODE
           mkdir -p app/calendar/aspire-south
           # Disposable test fixture for the existing route, not a second product.
           # The real layout, session proxy, Netlify and real origin are not copied.
@@ -718,6 +709,9 @@ jobs:
               const a=await check(first);
               const b=await check(await get('?checkout=verifying',{'x-nonce':'attacker','content-security-policy':"script-src 'nonce-attacker'"}));
               assert.notEqual(a,b,'Nonce reused');
+              const cancelled=await check(await get('?checkout=cancelled'));
+              assert.notEqual(cancelled,a,'Cancelled document reused nonce');
+              assert.notEqual(cancelled,b,'Cancelled document reused nonce');
               const rejected=await get('?view=family');
               assert.equal(rejected.status,503);
               assert.match(rejected.headers.get('cache-control')||'',/no-store/);
@@ -735,6 +729,8 @@ jobs:
               await denied(await call('expiry'),404,0,0,'private expiry before init');
               await denied(await call('reserve?x=1'),404,0,0,'query rejected');
               await denied(await call('reserve','GET'),405,0,0,'method rejected');
+              await denied(await call('inventory','GET'),405,0,0,'inventory GET rejected');
+              await denied(await call('status?checkout=verifying'),404,0,0,'status query rejected');
               await denied(await call('financial-webhook'),400,0,0,'missing signature');
               // A present invalid signature must not acknowledge payment.
               // Concurrent requests share the actual warm native initialization.
