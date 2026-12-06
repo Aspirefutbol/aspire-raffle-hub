@@ -64,3 +64,35 @@ export function createReviewCalendarPageGate(pin:Pin,observed:Identity){
   };
  };
 }
+
+// REVIEW ONLY: full-document response boundary. A real dynamic Next renderer
+// must consume renderHeaders (including the same nonce) and return complete
+// HTML. No legacy fallback, redirects or request-controlled headers. This
+// is not a mounted Next middleware, RSC or streaming SSR adapter.
+type PageAdmission=ReturnType<ReturnType<typeof createReviewCalendarPageGate>>;
+const unavailableHeaders={
+ 'content-type':'text/plain; charset=utf-8',
+ 'cache-control':'private, no-store, max-age=0',
+ 'referrer-policy':'no-referrer',
+ 'content-security-policy':"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+ 'x-content-type-options':'nosniff','x-frame-options':'DENY',
+ 'x-robots-tag':'noindex, nofollow, noarchive',
+ 'permissions-policy':'camera=(), microphone=(), geolocation=()'
+};
+export function createReviewCalendarDocumentHandler(
+ gate:ReturnType<typeof createReviewCalendarPageGate>,
+ render:(admission:PageAdmission)=>Promise<string>
+){
+ return async(request:Request):Promise<Response>=>{
+  try{
+   const admission=gate(request);
+   const headers=new Headers(admission.responseHeaders);
+   headers.set('content-type','text/html; charset=utf-8');
+   const html=await render(admission);
+   if(typeof html!=='string'||!html.trim())throw unavailable();
+   return new Response(html,{status:200,headers});
+  }catch{
+   return new Response('TEST calendar unavailable.',{status:503,headers:unavailableHeaders});
+  }
+ };
+}

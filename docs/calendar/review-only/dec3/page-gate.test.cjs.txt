@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const {createReviewCalendarPageGate,reviewCalendarPagePath}=require('./compiled/stripe-test-page-gate.js');
+const {createReviewCalendarPageGate,createReviewCalendarDocumentHandler,reviewCalendarPagePath}=require('./compiled/stripe-test-page-gate.js');
 const identity={siteId:'00000000-0000-4000-8000-000000000001',deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
 const origin='https://synthetic.example.invalid';
 const pin={...identity,origin};
@@ -38,4 +38,43 @@ test('fresh response CSP nonce and privacy headers; no inbound nonce or external
  assert.doesNotMatch(h['content-security-policy'],/attacker|unsafe-inline|unsafe-eval|https:/);
  assert.equal(h['referrer-policy'],'no-referrer');assert.match(h['cache-control'],/no-store/);
  assert.equal(h['x-frame-options'],'DENY');assert.match(h['x-robots-tag'],/noindex/);
+});
+
+test('document response applies authoritative nonce and privacy headers',async()=>{
+ const gate=createReviewCalendarPageGate(pin,identity);
+ let seen;
+ const handler=createReviewCalendarDocumentHandler(gate,async admission=>{
+  seen=admission.renderHeaders['x-nonce'];
+  admission.responseHeaders['content-security-policy']='default-src *';
+  return '<!doctype html><html><script nonce="'+seen+'"></script></html>';
+ });
+ const res=await handler(new Request(origin+reviewCalendarPagePath,{headers:{'x-nonce':'untrusted','content-security-policy':'default-src *'}}));
+ assert.equal(res.status,200);
+ assert.match(res.headers.get('content-type'),/^text\/html/);
+ assert.match(res.headers.get('cache-control'),/no-store/);
+ assert.equal(res.headers.get('referrer-policy'),'no-referrer');
+ assert.ok(res.headers.get('content-security-policy').includes("'nonce-"+seen+"'"));
+ assert.doesNotMatch(res.headers.get('content-security-policy'),/untrusted|default-src \*/);
+ assert.ok((await res.text()).includes('nonce="'+seen+'"'));
+});
+test('document boundary denies invalid admission before rendering and redacts renderer failures',async()=>{
+ const gate=createReviewCalendarPageGate(pin,identity);
+ let renders=0;
+ const handler=createReviewCalendarDocumentHandler(gate,async()=>{renders++;throw Error('synthetic-private-detail');});
+ for(const suffix of ['?view=family','?lang=es','?checkout=paid']){
+  const res=await handler(new Request(origin+reviewCalendarPagePath+suffix));
+  assert.equal(res.status,503);assert.equal(await res.text(),'TEST calendar unavailable.');
+  assert.match(res.headers.get('cache-control'),/no-store/);
+  assert.equal(res.headers.get('referrer-policy'),'no-referrer');
+  assert.match(res.headers.get('content-security-policy'),/default-src 'none'/);
+  assert.equal(res.headers.get('location'),null);
+ }
+ assert.equal(renders,0);
+ const failure=await handler(new Request(origin+reviewCalendarPagePath));
+ assert.equal(renders,1);assert.equal(failure.status,503);
+ assert.equal(await failure.text(),'TEST calendar unavailable.');
+ for(const result of ['', '  ', null, {html:'invalid'}]){
+  const bad=createReviewCalendarDocumentHandler(gate,async()=>result);
+  assert.equal((await bad(new Request(origin+reviewCalendarPagePath))).status,503);
+ }
 });
