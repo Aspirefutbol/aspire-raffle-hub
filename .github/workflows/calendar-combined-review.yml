@@ -72,6 +72,70 @@ jobs:
             "$source/combined-source-candidate.json" \
             "$REVIEW_SCRATCH/node_modules/typescript/bin/tsc" \
             "$REVIEW_SCRATCH/node_modules/@types"
+      - name: Audit exact locked production dependencies (public npm registry, no install)
+        shell: bash
+        run: |
+          set -euo pipefail
+          audit_dir="$REVIEW_SCRATCH/dependency-audit"
+          mkdir "$audit_dir"
+          node - "$audit_dir" <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const crypto = require('node:crypto');
+          const dir = process.argv[2];
+          const raw = fs.readFileSync('package-lock.json');
+          const lock = JSON.parse(raw);
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const root = lock.packages?.[''];
+          const same = (a,b) => JSON.stringify(Object.entries(a || {}).sort()) === JSON.stringify(Object.entries(b || {}).sort());
+          if (lock.lockfileVersion !== 3 || !root || root.name !== pkg.name || root.version !== pkg.version ||
+              !same(root.dependencies,pkg.dependencies) || !same(root.devDependencies,pkg.devDependencies) ||
+              !same(root.optionalDependencies,pkg.optionalDependencies) ||
+              pkg.workspaces || pkg.overrides) throw Error('Unexpected dependency graph');
+          for (const [key,entry] of Object.entries(lock.packages)) {
+            if (!key) continue;
+            if (!key.startsWith('node_modules/') || entry.link || !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(entry.version || ''))
+              throw Error('Unexpected locked dependency');
+            if (!entry.resolved && entry.inBundle && entry.dev && entry.optional) continue;
+            const url = new URL(entry.resolved);
+            if (url.origin !== 'https://registry.npmjs.org' || url.username || url.password || url.search || url.hash ||
+                !/^sha(?:512|1)-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity || ''))
+              throw Error('Non-public or unpinned dependency');
+          }
+          // Only public npm dependency metadata is needed. Do not copy scripts,
+          // project identity, npm configuration, credentials or source files.
+          const name = 'calendar-review-dependency-audit';
+          const manifest = {name,version:pkg.version,private:true,dependencies:pkg.dependencies,devDependencies:pkg.devDependencies};
+          if (pkg.optionalDependencies) manifest.optionalDependencies = pkg.optionalDependencies;
+          lock.name = name;
+          lock.packages[''] = {...root,name};
+          fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify(manifest));
+          fs.writeFileSync(path.join(dir,'package-lock.json'),JSON.stringify(lock));
+          fs.writeFileSync(path.join(dir,'user.npmrc'),'');
+          fs.writeFileSync(path.join(dir,'global.npmrc'),'');
+          console.log(JSON.stringify({sourceLockSha256:crypto.createHash('sha256').update(raw).digest('hex'),lockedEntries:Object.keys(lock.packages).length-1,pgPresent:Object.hasOwn(lock.packages,'node_modules/pg')}));
+          NODE
+          cd "$audit_dir"
+          set +e
+          env -i PATH="$PATH" HOME="$audit_dir" npm audit --package-lock-only --omit=dev --audit-level=high --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$audit_dir/user.npmrc" --globalconfig="$audit_dir/global.npmrc" > report.json 2> audit.stderr
+          audit_rc=$?
+          set -e
+          # Report counts, not raw advisory responses or diagnostics. Invalid or
+          # unavailable reports fail closed; low/moderate findings are visible
+          # but the existing repository high/critical gate is preserved.
+          node - "$audit_rc" <<'NODE'
+          const fs = require('node:fs');
+          let report;
+          try { report=JSON.parse(fs.readFileSync('report.json','utf8')); } catch { throw Error('Dependency audit unavailable'); }
+          const v=report.metadata?.vulnerabilities;
+          const keys=['info','low','moderate','high','critical','total'];
+          if(report.error || report.auditReportVersion!==2 || !v || keys.some(k=>!Number.isSafeInteger(v[k])||v[k]<0) ||
+             v.total!==keys.slice(0,-1).reduce((sum,k)=>sum+v[k],0) ||
+             !Number.isSafeInteger(report.metadata?.dependencies?.prod) || report.metadata.dependencies.prod<1)
+            throw Error('Dependency audit report invalid');
+          console.log(JSON.stringify({scope:'repository production lock; not installed runtime',productionDependencies:report.metadata.dependencies.prod,...Object.fromEntries(keys.map(k=>[k,v[k]]))}));
+          if(Number(process.argv[2])!==0 || v.high!==0 || v.critical!==0) throw Error('Dependency audit gate not passed');
+          NODE
       - name: Remove compiler scratch
         if: always()
         shell: bash
