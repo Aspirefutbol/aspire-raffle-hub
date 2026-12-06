@@ -452,6 +452,60 @@ jobs:
                 assert.equal(attempts,0);
               }finally{await pool.end();}
               console.log(JSON.stringify({scope:'actual pg Pool constructor through exact candidate bridge; offline only',pg:'8.23.1',sourceCount:sources.length,networkConnectAttempts:attempts,poolClosed:true,sqlExecuted:false}));
+              // Exercise the entire pinned entrypoint with actual native pools,
+              // not just the bridge in isolation. All connects/provider calls are
+              // trapped; no SQL, Stripe, active route or hosted site is exercised.
+              const {createReviewPinnedCalendarEntrypoint,proposedFinancialPath}=require(path.join(compiled,'stripe-test-calendar-composition.js'));
+              const siteId='00000000-0000-4000-8000-000000000001',siteOrigin='https://synthetic.example';
+              const identity={siteId,deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
+              const endpoint={host:'db.synthetic.example',database:'calendar_test',ca:'-----BEGIN CERTIFICATE-----',donorPassword:'synthetic-donor-password',ratePassword:'synthetic-rate-password',financialPassword:'synthetic-financial-password',expiryPassword:'synthetic-expiry-password'};
+              const pin={mode:'isolated-test',...identity,siteOrigin,databaseHost:endpoint.host,databaseName:endpoint.database,
+                databaseCaSha256:require('node:crypto').createHash('sha256').update(endpoint.ca).digest('hex'),accountId:'acct_demo',markerPriceId:'price_demo',
+                expiryPilot:{campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))}};
+              const provider={secretKey:'sk_test_synthetic',siteOrigin,providerScope:{accountId:pin.accountId,markerPriceId:pin.markerPriceId}};
+              const natives=[],closed=[];
+              let providerCalls=0,connectCalls=0,failAt=0,constructed=0;
+              class IntegratedPool extends Pool {
+                constructor(o){if(++constructed===failAt)throw Error('synthetic allocation failure');super(o);natives.push(this);}
+                connect(){connectCalls++;throw Error('Connection forbidden in offline entrypoint trial');}
+                async end(){await super.end();closed.push(this);}
+              }
+              const originalFetch=globalThis.fetch;
+              globalThis.fetch=async()=>{providerCalls++;throw Error('Provider forbidden in offline entrypoint trial');};
+              const mount=(observed=identity)=>createReviewPinnedCalendarEntrypoint(IntegratedPool,pin,endpoint,provider,'whsec_synthetic',observed,Buffer.alloc(32,17));
+              try{
+                await assert.rejects(mount({...identity,commitSha:'c'.repeat(40)}));
+                assert.equal(natives.length,0);
+                const runtime=await mount();
+                try{
+                  assert.equal(natives.length,4);
+                  assert.deepEqual(natives.map(p=>p.options.user).sort(),['calendar_test_donor_runtime','calendar_test_expiry_runtime','calendar_test_financial_runtime','calendar_test_rate_runtime']);
+                  assert.equal(natives.reduce((n,p)=>n+p.options.max,0),8);
+                  assert.ok(natives.every(p=>p.totalCount===0&&p.options.ssl.rejectUnauthorized===true&&p.options.ssl.ca===endpoint.ca&&p.options.host===endpoint.host&&p.options.database===endpoint.database));
+                  const admission=runtime.pageGate(new Request(siteOrigin+'/calendar/aspire-south'));
+                  assert.equal(admission.props.expectedOrigin,siteOrigin);
+                  assert.throws(()=>runtime.pageGate(new Request(siteOrigin+'/calendar/aspire-south?view=family')));
+                  const ctx={site:{id:siteId},ip:'192.0.2.1'};
+                  const post=(p)=>new Request(siteOrigin+p,{method:'POST',headers:{origin:siteOrigin,'content-type':'application/json'},body:'{}'});
+                  assert.equal((await runtime.handle(post(proposedFinancialPath),undefined)).status,503);
+                  assert.equal((await runtime.handle(post('/api/calendar/test/expiry'),ctx)).status,404);
+                  assert.equal((await runtime.handle(post(proposedFinancialPath),ctx)).status,400);
+                  runtime.createExpiryWorker();
+                  assert.throws(()=>runtime.createExpiryWorker());
+                }finally{await runtime.close();await runtime.close();}
+                assert.equal(closed.length,4);
+                assert.equal(new Set(closed).size,4);
+                // Simulate a failed third allocation; the first two actual pools
+                // must close without leaving a usable partial runtime.
+                failAt=constructed+3;
+                await assert.rejects(mount(),{message:'TEST calendar composition unavailable.'});
+                assert.equal(natives.length,6);
+                assert.equal(closed.length,6);
+                assert.equal(new Set(closed).size,6);
+                assert.equal(connectCalls,0);assert.equal(providerCalls,0);
+                console.log(JSON.stringify({scope:'actual pg four-role pinned entrypoint; offline admission and allocation only',poolsConstructed:natives.length,poolsClosed:closed.length,networkConnectAttempts:connectCalls,providerCalls,sqlExecuted:false,routeMounted:false}));
+              }finally{globalThis.fetch=originalFetch;}
+
             }finally{fs.rmSync(dir,{recursive:true,force:true});}
           }
           main().catch(()=>{console.error('Offline driver constructor trial failed');process.exitCode=1});
