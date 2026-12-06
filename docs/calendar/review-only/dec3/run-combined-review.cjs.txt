@@ -159,8 +159,43 @@ function exportReview(manifestPath) {
     return {dir,index};
   } catch(err) { fs.rmSync(dir,{recursive:true,force:true}); throw err; }
 }
+// Targeted offline credential-pattern gate. This is not a full-history or
+// entropy-based secret scan. Never log matched text, filenames or excerpts.
+function scanReviewCredentials(entries) {
+  const rules = [
+    ['stripe_secret', /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/],
+    ['stripe_webhook', /\bwhsec_[A-Za-z0-9]{24,}\b/],
+    ['github_token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
+    ['aws_access_id', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
+    ['private_key', /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/],
+    ['supabase_secret', /\bsb_secret_[A-Za-z0-9_-]{20,}\b/],
+    ['credential_url', /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?):\/\/[^\s"'<>/:@]+:[^\s"'<>/@]+@[^ \t\r\n"'<>/]+/i],
+    ['jwt', /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{20,}\b/]
+  ];
+  // Synthetic self-checks: generated in memory, not provider credentials.
+  const fixtures = [
+    'sk_'+'test_'+'A'.repeat(24), 'wh'+'sec_'+'A'.repeat(32),
+    'gh'+'p_'+'A'.repeat(36), 'AK'+'IA'+'A'.repeat(16),
+    '-----BEGIN '+'RSA PRIVATE KEY-----', 'sb_'+'secret_'+'A'.repeat(24),
+    'postgresql:'+'//example:synthetic@db.invalid/example',
+    'eyJ'+'A'.repeat(12)+'.'+'B'.repeat(16)+'.'+'C'.repeat(24)
+  ];
+  if (rules.some(([,pattern],i)=>!pattern.test(fixtures[i]) ||
+      pattern.test('process.env.STRIPE_SECRET_KEY'))) throw Error('Credential scan self-check failed');
+  if (entries.length !== 67) throw Error('Credential scan requires exact combined review entries');
+  const counts=Object.fromEntries(rules.map(([name])=>[name,0]));
+  for(const [,data] of entries) {
+    const value=new TextDecoder('utf-8',{fatal:true}).decode(data);
+    for(const [name,pattern] of rules) if(pattern.test(value)) counts[name]++;
+  }
+  const matchedRuleFilePairs=Object.values(counts).reduce((sum,n)=>sum+n,0);
+  console.log(JSON.stringify({scope:'exact decoded review export only',entriesScanned:entries.length,
+    patternSelfChecks:rules.length,matchedRuleFilePairs,counts}));
+  if(matchedRuleFilePairs) throw Error('Credential pattern gate failed; inspect securely without logging values');
+}
 function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
   const entries = loadEntries(manifestPath,expected,expectedCount);
+  if(expected===EXPECTED) scanReviewCredentials(entries);
   let reviewExportVerified = false;
   if (expected === EXPECTED) {
     const exported = exportReview(manifestPath);
