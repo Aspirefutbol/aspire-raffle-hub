@@ -201,3 +201,65 @@ export async function createReviewPinnedCalendarEntrypoint(
   createExpiryWorker:()=>runtime.createExpiryWorker(pilot)
  };
 }
+
+// REVIEW ONLY: native function registration contract for the existing site.
+// The future netlify/functions entry must export this exact literal path list
+// and POST method and default-export the returned handle. Do not register it
+// until the independent reviewer approves the actual Netlify mount and pins.
+// Netlify custom paths replace the default /.netlify/functions URL; still
+// reject any alternate path at runtime. Never expose the expiry worker here.
+export const reviewNativeFunctionConfig={
+ path:['/api/calendar/test/reserve','/api/calendar/test/checkout','/api/calendar/test/inventory','/api/calendar/test/status','/api/calendar/test/financial-webhook'],
+ method:'POST'
+} as const;
+type NativeInputs={
+ endpoint:Parameters<typeof createReviewPinnedCalendarEntrypoint>[2];
+ provider:Parameters<typeof createReviewPinnedCalendarEntrypoint>[3];
+ webhookSecret:string;
+ observed:Parameters<typeof createReviewPinnedCalendarEntrypoint>[5];
+ rateKey:Uint8Array;
+};
+type NativeRuntime=Awaited<ReturnType<typeof createReviewPinnedCalendarEntrypoint>>;
+// Read inputs from a reviewed server-only configuration loader, never from
+// HTTP data. In particular the independent pin cannot be supplied by load.
+// A warm function instance shares one initialization promise; an ambiguous
+// initialization failure stays closed until a new instance is started.
+export function createReviewNativeCalendarFunction(
+ Pool:PgConstructor,pin:ReviewDeploymentPin,load:()=>Promise<NativeInputs>
+){
+ const paths=new Set<string>(reviewNativeFunctionConfig.path);
+ const expected=[...donorMountPaths,proposedFinancialPath];
+ if(paths.size!==expected.length||expected.some(p=>!paths.has(p)))throw unavailable();
+ const fixed=Object.freeze({...pin,expiryPilot:Object.freeze({
+  campaignId:pin.expiryPilot.campaignId,participantIds:Object.freeze([...pin.expiryPilot.participantIds])
+ })});
+ let runtime:Promise<NativeRuntime>|undefined,stopping=false,closed:Promise<void>|undefined;
+ const unavailableResponse=()=>reply(503);
+ return {
+  async handle(request:Request,context:PlatformContext|undefined):Promise<Response>{
+   try{
+    if(stopping||context?.site?.id!==fixed.siteId)return unavailableResponse();
+    const url=new URL(request.url);
+    if(url.origin!==fixed.siteOrigin||url.username||url.password||url.search||url.hash||!paths.has(url.pathname))return reply(404);
+    if(request.method!=='POST')return reply(405);
+    if(url.pathname===proposedFinancialPath&&!request.headers.get('stripe-signature'))return reply(400);
+    if(!runtime)runtime=Promise.resolve().then(load).then(v=>createReviewPinnedCalendarEntrypoint(
+     Pool,fixed,v.endpoint,v.provider,v.webhookSecret,v.observed,v.rateKey
+    ));
+    const active=await runtime;
+    if(stopping)return unavailableResponse();
+    // Preserve the original Request and native Context, including the raw
+    // signed body. Never derive context from headers or parse before dispatch.
+    return await active.handle(request,context);
+   }catch{return unavailableResponse();}
+  },
+  // Private process lifecycle/test hook; never route to this method.
+  close():Promise<void>{
+   if(!closed){
+    stopping=true;
+    closed=(async()=>{if(runtime){const active=await runtime.catch(()=>undefined);if(active)await active.close();}})();
+   }
+   return closed;
+  }
+ };
+}
