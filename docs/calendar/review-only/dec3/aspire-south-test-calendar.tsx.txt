@@ -3,7 +3,7 @@
 // Do not import or mount until independent approval, actual synthetic TEST
 // environment and CSP/referrer-policy review. Family sharing remains separate.
 import { useEffect, useRef, useState } from "react";
-import { openReviewCalendar, createReviewBrowserCalendar, reviewCalendarAttemptStarted, markReviewCalendarAttemptStarted, reviewCalendarShare } from "../../lib/calendar/stripe-test-browser-calendar";
+import { openReviewCalendar, createReviewBrowserCalendar, reviewCalendarAttemptStarted, markReviewCalendarAttemptStarted, reviewCalendarShare, renderReviewCalendarQr } from "../../lib/calendar/stripe-test-browser-calendar";
 
 type Client=ReturnType<typeof createReviewBrowserCalendar>;
 type Inventory=Awaited<ReturnType<Client["inventory"]>>;
@@ -24,6 +24,8 @@ export function AspireSouthTestCalendar({initialLanguage="en"}:{initialLanguage?
  const [started,setStarted]=useState(true);
  const [failed,setFailed]=useState(false);
  const [shareFeedback,setShareFeedback]=useState<"copied"|"shared"|"failed"|null>(null);
+ const [qrVisible,setQrVisible]=useState(false);
+ const qrCanvas=useRef<HTMLCanvasElement|null>(null);
  const session=useRef<Session|null>(null), lock=useRef(true);
  const t=copy[lang],money=(c:number)=>new Intl.NumberFormat(lang==="es"?"es-US":"en-US",{style:"currency",currency:"USD"}).format(c/100);
  function updateInventory(next:Inventory){setInventory(next);if(next.mode==="fixed"&&next.fixedMultiplier!==null)setMult(next.fixedMultiplier);}
@@ -95,6 +97,22 @@ export function AspireSouthTestCalendar({initialLanguage="en"}:{initialLanguage?
   }catch(error){if(!(error instanceof Error&&error.name==="AbortError"))setShareFeedback("failed");}
   finally{lock.current=false;setBusy(false);}
  }
+ async function showQr(){
+  const current=session.current,canvas=qrCanvas.current;
+  if(lock.current||!current||!canvas)return;
+  lock.current=true;setBusy(true);setShareFeedback(null);setQrVisible(false);
+  try{
+   const qr=await import("qrcode");
+   await renderReviewCalendarQr(canvas,window.location.origin,current.caps.link,lang,
+    async (target,url,options)=>{await qr.toCanvas(target,url,options);});
+   if(session.current===current)setQrVisible(true);
+  }catch{canvas.width=0;canvas.height=0;setShareFeedback("failed");}
+  finally{lock.current=false;setBusy(false);}
+ }
+ function hideQr(){
+  if(qrCanvas.current){qrCanvas.current.width=0;qrCanvas.current.height=0;}
+  setQrVisible(false);
+ }
  const status=attempt?{HELD:t.held,CHECKOUT_PENDING:t.pending,PAID:t.paid,REFUNDED:t.refunded,EXPIRED:t.expired,CANCELLED:t.cancelled}[attempt.status]:null;
  const canSelect=!!inventory&&!started&&!busy&&!failed;
  return <main lang={lang} className="min-h-screen bg-canvas p-3 sm:p-4"><div className="mx-auto max-w-4xl space-y-3">
@@ -109,6 +127,6 @@ export function AspireSouthTestCalendar({initialLanguage="en"}:{initialLanguage?
   <section aria-live="polite" className="space-y-2">{status&&<p className="font-bold">{status} · {money(attempt!.totalCents)}</p>}{failed&&<p role="alert">{t.failed}</p>}{started&&!status&&!failed&&<p>{t.pending}</p>}
   {attempt&&(attempt.status==="HELD"||attempt.status==="CHECKOUT_PENDING")&&<button type="button" disabled={busy||failed} className="min-h-11 rounded-control bg-brand-700 px-4 text-white" onClick={checkout}>{t.checkout}</button>}
   <button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-4" onClick={refresh}>{t.refresh}</button>{started&&<p className="text-xs text-muted">{t.support}</p>}</section>
-  {inventory&&<section className="rounded-card border border-line bg-surface p-3"><h2 className="font-bold">{lang==="es"?"Compartir calendario de prueba":"Share TEST calendar"}</h2><p className="text-xs">{lang==="es"?"Comparte solo con participantes de la prueba.":"Share only with pilot participants."}</p><div className="mt-2 flex flex-wrap gap-2"><button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-3" onClick={()=>void share("share")}>{lang==="es"?"Compartir":"Share"}</button><button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-3" onClick={()=>void share("copy")}>{lang==="es"?"Copiar enlace":"Copy link"}</button></div>{shareFeedback&&<p role="status" className="mt-2 text-sm">{shareFeedback==="copied"?(lang==="es"?"Enlace copiado.":"Link copied."):shareFeedback==="shared"?(lang==="es"?"Acción de compartir completada.":"Device sharing completed."):(lang==="es"?"No se pudo compartir. Inténtalo de nuevo.":"Sharing unavailable. Try again.")}</p>}</section>}
+  {inventory&&<section className="rounded-card border border-line bg-surface p-3"><h2 className="font-bold">{lang==="es"?"Compartir calendario de prueba":"Share TEST calendar"}</h2><p className="text-xs">{lang==="es"?"Comparte solo con participantes de la prueba.":"Share only with pilot participants."}</p><div className="mt-2 flex flex-wrap gap-2"><button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-3" onClick={()=>void share("share")}>{lang==="es"?"Compartir":"Share"}</button><button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-3" onClick={()=>void share("copy")}>{lang==="es"?"Copiar enlace":"Copy link"}</button><button type="button" disabled={busy||!session.current} className="min-h-11 rounded-control border px-3" onClick={()=>qrVisible?hideQr():void showQr()}>{qrVisible?(lang==="es"?"Ocultar QR":"Hide QR"):(lang==="es"?"Mostrar QR":"Show QR")}</button></div><div hidden={!qrVisible} className="mt-3"><canvas ref={qrCanvas} className="max-w-full h-auto" role="img" aria-label={lang==="es"?"Código QR del enlace de prueba":"QR code for the TEST link"}/><p className="text-xs">{lang==="es"?"El código concede acceso al calendario de prueba. No publiques ni fotografíes fuera de la prueba.":"This code grants access to the TEST calendar. Do not publish or photograph outside the pilot."}</p></div>{shareFeedback&&<p role="status" className="mt-2 text-sm">{shareFeedback==="copied"?(lang==="es"?"Enlace copiado.":"Link copied."):shareFeedback==="shared"?(lang==="es"?"Acción de compartir completada.":"Device sharing completed."):(lang==="es"?"No se pudo compartir. Inténtalo de nuevo.":"Sharing unavailable. Try again.")}</p>}</section>}
  </div></main>;
 }

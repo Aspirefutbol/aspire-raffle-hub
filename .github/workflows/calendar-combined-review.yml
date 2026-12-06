@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install only the five lockfile-pinned compiler/type packages
+      - name: Install only the six lockfile-pinned compiler/type packages
         shell: bash
         run: |
           set -euo pipefail
@@ -36,7 +36,7 @@ jobs:
           const path = require('node:path');
           const scratch = process.argv[2];
           const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
-          const deps = {'typescript':'5.9.3','@types/node':'22.18.6','undici-types':'6.21.0','@types/react':'19.3.0','csstype':'3.2.3'};
+          const deps = {'typescript':'5.9.3','@types/node':'22.18.6','undici-types':'6.21.0','@types/react':'19.3.0','csstype':'3.2.3','@types/qrcode':'1.5.6'};
           const root = {name:'calendar-offline-review',version:'1.0.0',devDependencies:deps};
           const packages = {'':root};
           for (const [name, version] of Object.entries(deps)) {
@@ -48,7 +48,7 @@ jobs:
                 !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity) ||
                 entry.hasInstallScript || entry.link || entry.optionalDependencies ||
                 entry.peerDependencies || entry.bin && name !== 'typescript') throw Error('Unexpected compiler package');
-            const expected = name === '@types/node' ? {'undici-types':'~6.21.0'} : name === '@types/react' ? {'csstype':'^3.2.2'} : {};
+            const expected = name === '@types/node' ? {'undici-types':'~6.21.0'} : name === '@types/react' ? {'csstype':'^3.2.2'} : name === '@types/qrcode' ? {'@types/node':'*'} : {};
             if (JSON.stringify(entry.dependencies || {}) !== JSON.stringify(expected)) throw Error('Unexpected compiler dependencies');
             packages[key] = entry;
           }

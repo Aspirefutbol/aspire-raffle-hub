@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted,reviewCalendarShare}=require('./compiled/stripe-test-browser-calendar.js');
+const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted,reviewCalendarShare,renderReviewCalendarQr}=require('./compiled/stripe-test-browser-calendar.js');
 const {newCalendarCapability}=require('./compiled/stripe-test-donor-boundary.js');
 const origin='https://synthetic.example',route='/calendar/aspire-south',link=newCalendarCapability('link'),attempt=newCalendarCapability('attempt');
 const selection={days:[31,1],multiplier:5,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
@@ -137,4 +137,17 @@ test('share builder rejects attempt tokens, malformed links, noncanonical origin
  for(const args of [[origin,attempt,'en'],[origin,'bad','en'],[origin,link,'fr'],['http://synthetic.example',link,'en'],[origin+'/',link,'en'],[origin+'?x=1',link,'en'],['https://user@synthetic.example',link,'en']]){
   assert.throws(()=>reviewCalendarShare(...args));
  }
+});
+
+
+test('QR encoder receives only the issued donor URL with local rendering options',async()=>{
+ const canvas={},calls=[];
+ const encode=async(...args)=>calls.push(args);
+ for(const lang of ['en','es'])await renderReviewCalendarQr(canvas,origin,link,lang,encode);
+ assert.equal(calls.length,2);
+ for(const [target,url,options] of calls){assert.equal(target,canvas);assert.equal(url,origin+route+'#'+link);assert.deepEqual(options,{width:280,margin:4,errorCorrectionLevel:'M'});assert(!url.includes(attempt));}
+ for(const badLink of [attempt,'invalid'])await assert.rejects(renderReviewCalendarQr(canvas,origin,badLink,'en',encode));
+ await assert.rejects(renderReviewCalendarQr(canvas,'http://synthetic.example',link,'en',encode));
+ assert.equal(calls.length,2);
+ await assert.rejects(renderReviewCalendarQr(canvas,origin,link,'en',async()=>{throw Error('encoding failed');}));
 });

@@ -29,6 +29,13 @@ export function reviewCalendarShare(origin:string,link:string,language:'en'|'es'
  return {url:url.toString(),title:language==='es'?'[PRUEBA] Calendario de Aspire South':'[TEST] Aspire South calendar',
  text:language==='es'?'Solo prueba con jugadores ficticios. No uses datos ni dinero reales. Puedes elegir Español en el calendario.':'Synthetic-player test only. Do not use real data or money.'};
 }
+// QR encoding is local and explicit. Accept only the issued donor link, never
+// an attempt capability, and never send the URL to an external QR endpoint.
+export async function renderReviewCalendarQr(canvas:HTMLCanvasElement,origin:string,link:string,language:'en'|'es',
+ encode:(canvas:HTMLCanvasElement,url:string,options:{width:number;margin:number;errorCorrectionLevel:'M'})=>Promise<void>){
+ const value=reviewCalendarShare(origin,link,language);
+ await encode(canvas,value.url,{width:280,margin:4,errorCorrectionLevel:'M'});
+}
 // Fragment-only share links; never use a query token. Proposed tab-scoped
 // storage is a review decision: enables same-tab return but is readable by
 // same-origin JS. No localStorage, cookies, contact data, or checkout URL saved.
