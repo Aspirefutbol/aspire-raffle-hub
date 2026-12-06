@@ -263,3 +263,58 @@ export function createReviewNativeCalendarFunction(
   }
  };
 }
+
+/** REVIEW ONLY: server-side configuration boundary for the existing native
+ * function. The reviewed non-secret pin is not read from environment or HTTP.
+ * The platform adapter must independently obtain actual immutable deployment
+ * identity; this helper does not establish its provenance. The supplied secret
+ * reader must be server-only and scoped to the isolated TEST deployment.
+ */
+export const reviewNativeSecretNames=[
+ 'ASPIRE_CALENDAR_TEST_DB_CA','ASPIRE_CALENDAR_TEST_DONOR_PASSWORD',
+ 'ASPIRE_CALENDAR_TEST_RATE_PASSWORD','ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD',
+ 'ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD','ASPIRE_CALENDAR_TEST_STRIPE_KEY',
+ 'ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET','ASPIRE_CALENDAR_TEST_RATE_KEY'
+] as const;
+type NativeSecretName=typeof reviewNativeSecretNames[number];
+export function createReviewNativeInputsLoader(
+ pin:ReviewDeploymentPin,observe:()=>Promise<NativeInputs['observed']>,
+ readSecret:(name:NativeSecretName)=>string|undefined
+):()=>Promise<NativeInputs>{
+ const fixed=Object.freeze({...pin});
+ return async()=>{
+  try{
+   if(fixed.mode!=='isolated-test')throw unavailable();
+   // Identity drift rejects before any secret access. No request-derived
+   // values or fallback to generic Stripe/database environment variables.
+   const observed=Object.freeze({...await observe()});
+   createReviewCalendarPageGate({siteId:fixed.siteId,deployId:fixed.deployId,
+    commitSha:fixed.commitSha,origin:fixed.siteOrigin},observed);
+   const read=(name:NativeSecretName)=>{
+    const value=readSecret(name);
+    if(typeof value!=='string'||!value.length||value.includes('\0'))throw unavailable();
+    return value;
+   };
+   const ca=read('ASPIRE_CALENDAR_TEST_DB_CA');
+   if(!/^[0-9a-f]{64}$/.test(fixed.databaseCaSha256)||
+      createHash('sha256').update(ca,'utf8').digest('hex')!==fixed.databaseCaSha256)throw unavailable();
+   const encoded=read('ASPIRE_CALENDAR_TEST_RATE_KEY');
+   if(!/^[A-Za-z0-9_-]{43}$/.test(encoded))throw unavailable();
+   const rateKey=Buffer.from(encoded,'base64url');
+   if(rateKey.length!==32||rateKey.toString('base64url')!==encoded||rateKey.every(b=>b===0))throw unavailable();
+   const endpoint={host:fixed.databaseHost,database:fixed.databaseName,ca,
+    donorPassword:read('ASPIRE_CALENDAR_TEST_DONOR_PASSWORD'),
+    ratePassword:read('ASPIRE_CALENDAR_TEST_RATE_PASSWORD'),
+    financialPassword:read('ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD'),
+    expiryPassword:read('ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD')};
+   const passwords=[endpoint.donorPassword,endpoint.ratePassword,endpoint.financialPassword,endpoint.expiryPassword];
+   if(passwords.some(p=>p.length<20)||new Set(passwords).size!==4)throw unavailable();
+   const secretKey=read('ASPIRE_CALENDAR_TEST_STRIPE_KEY');
+   const webhookSecret=read('ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET');
+   if(!/^sk_test_[A-Za-z0-9_]+$/.test(secretKey)||!/^whsec_[A-Za-z0-9_]{8,}$/.test(webhookSecret))throw unavailable();
+   return {endpoint,provider:{secretKey,siteOrigin:fixed.siteOrigin,
+    providerScope:{accountId:fixed.accountId,markerPriceId:fixed.markerPriceId}},
+    webhookSecret,observed,rateKey};
+  }catch{throw unavailable();}
+ };
+}

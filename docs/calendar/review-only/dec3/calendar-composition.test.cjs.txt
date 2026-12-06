@@ -286,3 +286,55 @@ test('native mount fails closed on independent identity drift and does not repea
  for(let i=0;i<2;i++)assert.equal((await native.handle(req(reserve),ctx)).status,503);
  assert.equal(loads,1);assert.equal(pools,0);await native.close();
 });
+
+test('server-only input loader binds reviewed pin and allowlisted secret names; rejects drift before secret access',async()=>{
+ const {createReviewNativeInputsLoader,reviewNativeSecretNames,createReviewNativeCalendarFunction}=require('./compiled/stripe-test-calendar-composition');
+ const pin={mode:'isolated-test',...identity,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))}};
+ const secrets={
+  ASPIRE_CALENDAR_TEST_DB_CA:endpoint.ca,
+  ASPIRE_CALENDAR_TEST_DONOR_PASSWORD:endpoint.donorPassword,
+  ASPIRE_CALENDAR_TEST_RATE_PASSWORD:endpoint.ratePassword,
+  ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD:endpoint.financialPassword,
+  ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD:endpoint.expiryPassword,
+  ASPIRE_CALENDAR_TEST_STRIPE_KEY:config.secretKey,
+  ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET:secret,
+  ASPIRE_CALENDAR_TEST_RATE_KEY:key.toString('base64url')
+ };
+ let reads=[];
+ const reader=name=>{reads.push(name);assert.ok(Object.hasOwn(secrets,name));return secrets[name];};
+ const drift=createReviewNativeInputsLoader(pin,async()=>({...identity,commitSha:'c'.repeat(40)}),reader);
+ await assert.rejects(drift(),{message:'TEST calendar composition unavailable.'});
+ assert.deepEqual(reads,[]);
+ const loader=createReviewNativeInputsLoader(pin,async()=>identity,reader);
+ const input=await loader();
+ assert.deepEqual(new Set(reads),new Set(reviewNativeSecretNames));
+ assert.equal(reads.length,8);
+ assert.deepEqual(input.endpoint,endpoint);
+ assert.deepEqual(input.provider,{secretKey:config.secretKey,siteOrigin:origin,providerScope:config.providerScope});
+ assert.deepEqual(input.rateKey,key);
+ assert.deepEqual(input.observed,identity);
+ assert.notEqual(input.observed,identity);
+ for(const name of reviewNativeSecretNames){
+  const incomplete=createReviewNativeInputsLoader(pin,async()=>identity,n=>n===name?undefined:secrets[n]);
+  await assert.rejects(incomplete(),{message:'TEST calendar composition unavailable.'});
+ }
+ for(const [name,value] of [
+  ['ASPIRE_CALENDAR_TEST_DB_CA',endpoint.ca+'x'],
+  ['ASPIRE_CALENDAR_TEST_RATE_KEY',key.toString('base64url')+'='],
+  ['ASPIRE_CALENDAR_TEST_RATE_KEY',Buffer.alloc(32).toString('base64url')],
+  ['ASPIRE_CALENDAR_TEST_RATE_KEY',key.toString('base64url').slice(0,-1)+'F'],
+  ['ASPIRE_CALENDAR_TEST_STRIPE_KEY','sk_'+'live_synthetic'],
+  ['ASPIRE_CALENDAR_TEST_RATE_PASSWORD',endpoint.donorPassword],
+  ['ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET','invalid']
+ ]){
+  const bad=createReviewNativeInputsLoader(pin,async()=>identity,n=>n===name?value:secrets[n]);
+  await assert.rejects(bad(),{message:'TEST calendar composition unavailable.'});
+ }
+ let pools=0;
+ class Pg {constructor(){pools++;}on(){}async end(){}}
+ const failed=createReviewNativeCalendarFunction(Pg,pin,createReviewNativeInputsLoader(pin,async()=>identity,()=>{throw Error('synthetic private detail');}));
+ try{
+  const result=await failed.handle(req(proposedFinancialPath,{'stripe-signature':'invalid'}),ctx);
+  assert.equal(result.status,503);assert.equal(await result.text(),'');assert.equal(pools,0);
+ }finally{await failed.close();}
+});

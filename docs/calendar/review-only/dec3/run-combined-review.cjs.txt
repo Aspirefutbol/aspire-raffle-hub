@@ -103,11 +103,11 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([settlementTestName,settlementTest]);
     const compositionName = 'candidate/lib/calendar/stripe-test-calendar-composition.ts';
     const composition = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-calendar-composition.ts.txt'));
-    if (sha(composition) !== 'b498c7751b981fe581a3b190dda2c673ef0c985f1d9569efe9df7ccba5f33ac1' || entries.some(e=>e[0]===compositionName)) throw Error('Unified composition source checksum or layout mismatch');
+    if (sha(composition) !== 'b90f22bb716a60d710d8ba58e54ca9b0a589466f4a8724f6de8aee90866ace26' || entries.some(e=>e[0]===compositionName)) throw Error('Unified composition source checksum or layout mismatch');
     entries.push([compositionName,composition]);
     const compositionTestName = 'calendar-composition.test.cjs';
     const compositionTest = fs.readFileSync(path.join(path.dirname(manifestPath),compositionTestName+'.txt'));
-    if (sha(compositionTest) !== 'f2e93b6593688c79d017e4f94242da8f5473b153944313216e21e91e5d63bb64' || entries.some(e=>e[0]===compositionTestName)) throw Error('Unified composition test checksum or layout mismatch');
+    if (sha(compositionTest) !== '8db47ff8dfb893764a4ff84debd0b232ac75a1e45118aa685673ee0c9b3f55bd' || entries.some(e=>e[0]===compositionTestName)) throw Error('Unified composition test checksum or layout mismatch');
     entries.push([compositionTestName,compositionTest]);
     const expirySelector = fs.readFileSync(path.join(path.dirname(manifestPath),'expiry-selector-review.sql.txt'));
     if(sha(expirySelector)!=='b3aef9ca4e40336f1a79e754d755490366d8b5ee445ec7a6ad06f471337e3b73') throw Error('Expiry selector SQL checksum mismatch');
