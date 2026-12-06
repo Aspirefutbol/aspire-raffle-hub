@@ -545,7 +545,9 @@ jobs:
           const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
           const [loader,manifest]=process.argv.slice(2);
           const {dir,index}=require(loader).exportReview(manifest);
-          const wanted=['candidate/lib/calendar/stripe-test-page-gate.ts','candidate/lib/calendar/stripe-test-browser-calendar.ts','candidate/components/calendar/aspire-south-test-calendar.tsx'];
+          const wanted=index.files.filter(r=>r.name.startsWith('candidate/lib/calendar/')&&r.name.endsWith('.ts')).map(r=>r.name);
+          assert.equal(wanted.length,25);
+          wanted.push('candidate/components/calendar/aspire-south-test-calendar.tsx');
           try{
             for(const name of wanted){
               const record=index.files.find(r=>r.name===name);
@@ -598,6 +600,64 @@ jobs:
           }
           export const config={matcher:['/calendar/aspire-south']};
           TS
+          # Exercise the exact native admission/runtime through real local HTTP.
+          # This fixture supplies fictional context and never becomes a Netlify
+          # registration or production route. Native pg connections are trapped.
+          mkdir -p 'app/api/calendar/test/[operation]'
+          cat > 'app/api/calendar/test/[operation]/route.ts' <<'TS'
+          import {createHash} from 'node:crypto';
+          import {createReviewNativeCalendarFunction,createReviewNativeInputsLoader,type ReviewDeploymentPin} from '../../../../../lib/calendar/stripe-test-calendar-composition';
+          export const runtime='nodejs';
+          export const dynamic='force-dynamic';
+          const identity={siteId:'00000000-0000-4000-8000-000000000001',deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
+          const origin='https://synthetic.example';
+          const ca='-----BEGIN CERTIFICATE-----';
+          const pin:ReviewDeploymentPin={mode:'isolated-test',...identity,siteOrigin:origin,databaseHost:'db.synthetic.example',
+            databaseName:'calendar_test',databaseCaSha256:createHash('sha256').update(ca).digest('hex'),
+            accountId:'acct_demo',markerPriceId:'price_demo',
+            expiryPilot:{campaignId:'00000000-0000-4000-8000-000000000010',
+              participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))}};
+          const secrets={
+            ASPIRE_CALENDAR_TEST_DB_CA:ca,
+            ASPIRE_CALENDAR_TEST_DONOR_PASSWORD:'synthetic-donor-password',
+            ASPIRE_CALENDAR_TEST_RATE_PASSWORD:'synthetic-rate-password',
+            ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD:'synthetic-financial-password',
+            ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD:'synthetic-expiry-password',
+            ASPIRE_CALENDAR_TEST_STRIPE_KEY:'sk_test_synthetic',
+            ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET:'whsec_synthetic',
+            ASPIRE_CALENDAR_TEST_RATE_KEY:Buffer.alloc(32,17).toString('base64url')
+          };
+          const {Pool}=require('pg');
+          let loads=0,pools=0,connects=0;
+          type Options=ConstructorParameters<Parameters<typeof createReviewNativeCalendarFunction>[0]>[0];
+          class NoConnectPool {
+            private readonly native;
+            constructor(options:Options){this.native=new Pool(options);pools++;}
+            on(event:'error',listener:(error:unknown)=>void){return this.native.on(event,listener);}
+            async end(){await this.native.end();}
+            async connect():Promise<never>{connects++;throw Error('Offline fixture forbids database connections');}
+          }
+          const load=createReviewNativeInputsLoader(pin,async()=>{loads++;return identity;},name=>secrets[name]);
+          const native=createReviewNativeCalendarFunction(NoConnectPool,pin,load);
+          async function dispatch(request:Request){
+            const url=new URL(request.url);
+            // Only the disposable loopback fixture translates its origin and
+            // supplies a fictional platform Context. Never use this adapter in
+            // deployment; actual Netlify must pass its authentic Context and
+            // untouched Request. Forward bytes without JSON parsing here.
+            const raw=request.method==='POST'?await request.arrayBuffer():undefined;
+            const mapped=new Request(origin+url.pathname+url.search,{method:request.method,headers:request.headers,body:raw});
+            const response=await native.handle(mapped,{site:{id:identity.siteId},ip:'192.0.2.1'});
+            const headers=new Headers(response.headers);
+            // Counts are fixture-only assertions, never deployed headers.
+            headers.set('x-fixture-loads',String(loads));
+            headers.set('x-fixture-pools',String(pools));
+            headers.set('x-fixture-connects',String(connects));
+            return new Response(response.body,{status:response.status,headers});
+          }
+          export const POST=dispatch;
+          export const GET=dispatch;
+          TS
           cat > probe.cjs <<'NODE'
           const assert=require('node:assert/strict'),cp=require('node:child_process'),path=require('node:path');
           const cli=path.join(process.cwd(),'node_modules/next/dist/bin/next');
@@ -638,7 +698,27 @@ jobs:
               assert.equal(rejected.status,503);
               assert.match(rejected.headers.get('cache-control')||'',/no-store/);
               assert.equal(await rejected.text(),'TEST calendar unavailable.');
-              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,externalNetwork:false,sqlExecuted:false,providerCalls:0,hostedRouteMounted:false}));
+              const api='http://127.0.0.1:31337/api/calendar/test/';
+              const call=(path,method='POST',headers={})=>fetch(api+path,{method,headers,body:method==='POST'?' { } ':undefined,redirect:'manual',signal:AbortSignal.timeout(5000)});
+              async function denied(response,status,loads,pools){
+                assert.equal(response.status,status);
+                assert.match(response.headers.get('cache-control')||'',/no-store/);
+                assert.equal(response.headers.get('x-fixture-loads'),String(loads));
+                assert.equal(response.headers.get('x-fixture-pools'),String(pools));
+                assert.equal(response.headers.get('x-fixture-connects'),'0');
+                assert.equal(await response.text(),'');
+              }
+              await denied(await call('expiry'),404,0,0);
+              await denied(await call('reserve?x=1'),404,0,0);
+              await denied(await call('reserve','GET'),405,0,0);
+              await denied(await call('financial-webhook'),400,0,0);
+              // A present invalid signature must not acknowledge payment.
+              // Concurrent requests share the actual warm native initialization.
+              const bad=await Promise.all([call('financial-webhook','POST',{'stripe-signature':'invalid'}),
+                call('financial-webhook','POST',{'stripe-signature':'invalid'})]);
+              for(const response of bad)await denied(response,503,1,4);
+              await denied(await call('expiry'),404,1,4);
+              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,invalidWebhookDenied:true,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
           main().catch(e=>{console.error(e.message);process.exitCode=1});
