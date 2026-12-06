@@ -243,12 +243,13 @@ test('pinned scheduler cannot substitute another campaign or mutate the reviewed
  }finally{await c.close();}
 });
 
-test('native registration contract rejects alternate routes, non-POST and unsigned webhooks before initialization; shares warm initialization',async()=>{
+test('native registration contract rejects alternate routes, non-POST and unsigned webhooks before initialization; shares warm initialization',async(t)=>{
  const {createReviewNativeCalendarFunction,reviewNativeFunctionConfig}=require('./compiled/stripe-test-calendar-composition');
  const campaignId='00000000-0000-4000-8000-000000000010',participantIds=[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'));
  const pin={mode:'isolated-test',...identity,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId,participantIds}};
  const provider={secretKey:config.secretKey,siteOrigin:origin,providerScope:config.providerScope};
- let loads=0,pools=0,ended=0,connects=0;
+ let loads=0,pools=0,ended=0,connects=0,providerCalls=0;
+ t.mock.method(globalThis,'fetch',async()=>{providerCalls++;throw Error('unexpected synthetic provider call');});
  class Pg {
   constructor(){pools++;}
   on(){}
@@ -267,7 +268,12 @@ test('native registration contract rejects alternate routes, non-POST and unsign
  assert.equal(loads,0);assert.equal(pools,0);
  const a=req(proposedFinancialPath,{'stripe-signature':'invalid'}),b=req(proposedFinancialPath,{'stripe-signature':'invalid'});
  const results=await Promise.all([native.handle(a,ctx),native.handle(b,ctx)]);
- assert.ok(results.every(r=>r.status===400));assert.equal(loads,1);assert.equal(pools,4);assert.equal(connects,0);
+ // Missing signature is rejected at admission (400); a present but invalid
+ // signature follows the existing financial ingress retry/failure policy (503).
+ // Neither path may acknowledge the event, reach Stripe, or acquire SQL.
+ assert.deepEqual(results.map(r=>r.status),[503,503]);
+ assert.deepEqual(await Promise.all(results.map(r=>r.text())),['','']);
+ assert.equal(loads,1);assert.equal(pools,4);assert.equal(connects,0);assert.equal(providerCalls,0);
  await native.close();await native.close();assert.equal(ended,4);
  assert.equal((await native.handle(req(reserve),ctx)).status,503);
 });
