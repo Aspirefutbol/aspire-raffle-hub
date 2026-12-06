@@ -17,7 +17,7 @@ concurrency:
 jobs:
   exact-candidate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -191,6 +191,97 @@ jobs:
           if(!denied)throw Error('Audit detail rejection self-check failed');
           console.log(JSON.stringify({scope:'sanitized public advisory identities',findings:advisorySummary(report.vulnerabilities,graph,v)}));
           if(Number(process.argv[2])!==0 || v.high!==0 || v.critical!==0) throw Error('Dependency audit gate not passed');
+          NODE
+      - name: Resolve and audit proposed Next remediation in scratch (no install)
+        shell: bash
+        run: |
+          set -euo pipefail
+          original="$REVIEW_SCRATCH/dependency-audit"
+          trial="$REVIEW_SCRATCH/next-remediation"
+          mkdir "$trial"
+          node - "$original" "$trial" <<'NODE'
+          const fs=require('node:fs');
+          const path=require('node:path');
+          const [src,dst]=process.argv.slice(2);
+          const pkg=JSON.parse(fs.readFileSync(path.join(src,'package.json'),'utf8'));
+          const lock=JSON.parse(fs.readFileSync(path.join(src,'package-lock.json'),'utf8'));
+          // Exact registry candidate identified by the prior audit, not a floating upgrade.
+          if(pkg.dependencies.next!=='16.4.2'||lock.packages?.['node_modules/next']?.version!=='16.4.2')
+            throw Error('Remediation baseline changed; review the proposal');
+          // Reject root non-registry selectors before asking npm to resolve.
+          for(const field of ['dependencies','devDependencies','optionalDependencies'])
+            for(const [name,spec] of Object.entries(pkg[field]||{}))
+              if(!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)||
+                 typeof spec!=='string'||!/^[0-9~^*][0-9.xX~^*<>= |+-]*$/.test(spec))
+                throw Error('Unexpected root dependency selector');
+          pkg.dependencies.next='16.5.0';
+          fs.writeFileSync(path.join(dst,'package.json'),JSON.stringify(pkg));
+          fs.writeFileSync(path.join(dst,'package-lock.json'),JSON.stringify(lock));
+          for(const file of ['user.npmrc','global.npmrc'])fs.writeFileSync(path.join(dst,file),'');
+          NODE
+          cd "$trial"
+          # Only sanitized public metadata; no scripts, package extraction, app files,
+          # provider credentials or repository modifications. Capture raw npm output privately.
+          if ! env -i PATH="$PATH" HOME="$trial" npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > resolve.stdout 2> resolve.stderr; then
+            echo 'Remediation lock resolution failed; exact baseline remains unchanged.'
+            exit 1
+          fi
+          node - "$original" <<'NODE'
+          const fs=require('node:fs');
+          const crypto=require('node:crypto');
+          const old=JSON.parse(fs.readFileSync(process.argv[2]+'/package-lock.json','utf8'));
+          const raw=fs.readFileSync('package-lock.json');
+          const lock=JSON.parse(raw);
+          const manifest=JSON.parse(fs.readFileSync('package.json','utf8'));
+          const root=lock.packages?.[''];
+          const same=(a,b)=>JSON.stringify(Object.entries(a||{}).sort())===JSON.stringify(Object.entries(b||{}).sort());
+          if(lock.lockfileVersion!==3||root?.name!==manifest.name||
+             root.version!==manifest.version||root.dependencies?.next!=='16.5.0'||
+             lock.packages['node_modules/next']?.version!=='16.5.0'||
+             !same(root.dependencies,{...old.packages[''].dependencies,next:'16.5.0'})||
+             !same(root.devDependencies,old.packages[''].devDependencies)||
+             !same(root.optionalDependencies,old.packages[''].optionalDependencies))
+            throw Error('Unexpected remediation root');
+          for(const [key,entry] of Object.entries(lock.packages)){
+            if(!key)continue;
+            if(!key.startsWith('node_modules/')||entry.link||
+               !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(entry.version||''))
+              throw Error('Unexpected resolved package');
+            if(!entry.resolved&&entry.inBundle&&entry.dev&&entry.optional)continue;
+            const url=new URL(entry.resolved);
+            if(url.origin!=='https://registry.npmjs.org'||url.username||url.password||url.search||url.hash||
+               !/^sha(?:512|1)-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity||''))
+              throw Error('Unexpected registry or integrity');
+          }
+          const paths=new Set([...Object.keys(old.packages),...Object.keys(lock.packages)]);
+          let added=0,removed=0,changed=0;
+          for(const p of paths){if(!p)continue;
+            if(!old.packages[p])added++;
+            else if(!lock.packages[p])removed++;
+            else if(JSON.stringify(old.packages[p])!==JSON.stringify(lock.packages[p]))changed++;
+          }
+          if(fs.existsSync('node_modules'))throw Error('Unexpected package extraction');
+          console.log(JSON.stringify({scope:'scratch Next remediation only',next:'16.5.0',
+            eslintConfigNext:lock.packages['node_modules/eslint-config-next']?.version,
+            lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),added,removed,changed}));
+          NODE
+          set +e
+          env -i PATH="$PATH" HOME="$trial" npm audit --package-lock-only --omit=dev --audit-level=moderate --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > report.json 2> audit.stderr
+          rc=$?
+          set -e
+          node - "$rc" <<'NODE'
+          const fs=require('node:fs');
+          let r;try{r=JSON.parse(fs.readFileSync('report.json','utf8'))}catch{throw Error('Remediation audit unavailable')}
+          const v=r.metadata?.vulnerabilities;
+          const keys=['info','low','moderate','high','critical','total'];
+          if(r.error||r.auditReportVersion!==2||!v||keys.some(k=>!Number.isSafeInteger(v[k])||v[k]<0)||
+             v.total!==keys.slice(0,-1).reduce((s,k)=>s+v[k],0)||
+             !Number.isSafeInteger(r.metadata?.dependencies?.prod)||r.metadata.dependencies.prod<1)
+            throw Error('Invalid remediation audit report');
+          console.log(JSON.stringify({scope:'proposed scratch production lock only',productionDependencies:r.metadata.dependencies.prod,
+            ...Object.fromEntries(keys.map(k=>[k,v[k]])),nextStillReported:Object.hasOwn(r.vulnerabilities||{},'next')}));
+          if(Number(process.argv[2])!==0||v.moderate||v.high||v.critical||Object.hasOwn(r.vulnerabilities||{},'next'))
+            throw Error('Proposed remediation has not cleared the gate');
           NODE
       - name: Remove compiler scratch
         if: always()
