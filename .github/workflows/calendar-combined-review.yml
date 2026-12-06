@@ -723,25 +723,26 @@ jobs:
               assert.match(rejected.headers.get('cache-control')||'',/no-store/);
               assert.equal(await rejected.text(),'TEST calendar unavailable.');
               const api='http://127.0.0.1:31337/api/calendar/test/';
-              const call=(path,method='POST',headers={})=>fetch(api+path,{method,headers,body:method==='POST'?' { } ':undefined,redirect:'manual',signal:AbortSignal.timeout(5000)});
-              async function denied(response,status,loads,pools){
-                assert.equal(response.status,status);
+              const call=(path,method='POST',headers={})=>fetch(api+path,{method,headers:{'content-type':'application/json',...headers},body:method==='POST'?' { } ':undefined,redirect:'manual',signal:AbortSignal.timeout(5000)});
+              async function denied(response,status,loads,pools,label){
+                assert.equal(response.status,status,label+' status');
                 assert.match(response.headers.get('cache-control')||'',/no-store/);
                 assert.equal(response.headers.get('x-fixture-loads'),String(loads));
                 assert.equal(response.headers.get('x-fixture-pools'),String(pools));
                 assert.equal(response.headers.get('x-fixture-connects'),'0');
                 assert.equal(await response.text(),'');
               }
-              await denied(await call('expiry'),404,0,0);
-              await denied(await call('reserve?x=1'),404,0,0);
-              await denied(await call('reserve','GET'),405,0,0);
-              await denied(await call('financial-webhook'),400,0,0);
+              await denied(await call('expiry'),404,0,0,'private expiry before init');
+              await denied(await call('reserve?x=1'),404,0,0,'query rejected');
+              await denied(await call('reserve','GET'),405,0,0,'method rejected');
+              await denied(await call('financial-webhook'),400,0,0,'missing signature');
               // A present invalid signature must not acknowledge payment.
               // Concurrent requests share the actual warm native initialization.
               const bad=await Promise.all([call('financial-webhook','POST',{'stripe-signature':'invalid'}),
                 call('financial-webhook','POST',{'stripe-signature':'invalid'})]);
-              for(const response of bad)await denied(response,503,1,4);
-              await denied(await call('expiry'),404,1,4);
+              for(const response of bad)await denied(response,503,1,4,'invalid signature with JSON media');
+              await denied(await call('financial-webhook','POST',{'stripe-signature':'invalid','content-type':'text/plain'}),400,1,4,'invalid media');
+              await denied(await call('expiry'),404,1,4,'private expiry after init');
               console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,invalidWebhookDenied:true,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
