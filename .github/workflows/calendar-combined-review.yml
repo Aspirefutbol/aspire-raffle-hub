@@ -17,7 +17,7 @@ concurrency:
 jobs:
   exact-candidate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
@@ -516,6 +516,139 @@ jobs:
             "$node_bin" "$driver/probe.cjs" "$REVIEW_SCRATCH/run-combined-review.cjs" \
             "$GITHUB_WORKSPACE/docs/calendar/review-only/dec3/combined-source-candidate.json" \
             "$REVIEW_SCRATCH/node_modules/typescript/bin/tsc" "$REVIEW_SCRATCH/node_modules/@types"
+      - name: Exercise actual Next dynamic donor page in disposable loopback-only fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          trial="$REVIEW_SCRATCH/pg-remediation"
+          fixture="$REVIEW_SCRATCH/next-page-probe"
+          mkdir "$fixture"
+          node - "$trial" "$fixture" <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+          const [trial,fixture]=process.argv.slice(2);
+          const raw=fs.readFileSync(path.join(trial,'package-lock.json'));
+          if(crypto.createHash('sha256').update(raw).digest('hex')!=='8d3732e9b2c3d12735ea1d14459c3b67b420cefca363ce7091cced6197362ffc')
+            throw Error('Audited combined graph drift');
+          const lock=JSON.parse(raw);
+          if(lock.packages['node_modules/next']?.version!=='16.5.0')throw Error('Framework version mismatch');
+          for(const name of ['package.json','package-lock.json','user.npmrc','global.npmrc'])
+            fs.copyFileSync(path.join(trial,name),path.join(fixture,name),fs.constants.COPYFILE_EXCL);
+          NODE
+          cd "$fixture"
+          # Exact audited graph in disposable scratch; no application installation.
+          env -i PATH="$PATH" HOME="$fixture" npm ci --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$fixture/user.npmrc" --globalconfig="$fixture/global.npmrc" > install.stdout 2> install.stderr || { echo 'Framework fixture installation failed'; exit 1; }
+          cp -a "$REVIEW_SCRATCH/node_modules/typescript" node_modules/
+          mkdir -p node_modules/@types
+          cp -a "$REVIEW_SCRATCH/node_modules/@types/." node_modules/@types/
+          cp -a "$REVIEW_SCRATCH/node_modules/undici-types" "$REVIEW_SCRATCH/node_modules/csstype" node_modules/
+          node - "$REVIEW_SCRATCH/run-combined-review.cjs" "$GITHUB_WORKSPACE/docs/calendar/review-only/dec3/combined-source-candidate.json" <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+          const [loader,manifest]=process.argv.slice(2);
+          const {dir,index}=require(loader).exportReview(manifest);
+          const wanted=['candidate/lib/calendar/stripe-test-page-gate.ts','candidate/lib/calendar/stripe-test-browser-calendar.ts','candidate/components/calendar/aspire-south-test-calendar.tsx'];
+          try{
+            for(const name of wanted){
+              const record=index.files.find(r=>r.name===name);
+              assert.ok(record);
+              const target=name.slice('candidate/'.length);
+              fs.mkdirSync(path.dirname(target),{recursive:true});
+              fs.copyFileSync(path.join(dir,record.exported),target,fs.constants.COPYFILE_EXCL);
+            }
+          }finally{fs.rmSync(dir,{recursive:true,force:true});}
+          NODE
+          mkdir -p app/calendar/aspire-south
+          # Disposable test fixture for the existing route, not a second product.
+          # The real layout, session proxy, Netlify and real origin are not copied.
+          cat > app/layout.tsx <<'TSX'
+          import type {ReactNode} from 'react';
+          export default function Layout({children}:{children:ReactNode}){
+            return <html lang="en"><body>{children}</body></html>;
+          }
+          TSX
+          cat > app/calendar/aspire-south/page.tsx <<'TSX'
+          import {headers} from 'next/headers';
+          import {AspireSouthTestCalendar} from '../../../components/calendar/aspire-south-test-calendar';
+          export const dynamic='force-dynamic';
+          export default async function Page(){
+            const h=await headers(),nonce=h.get('x-nonce'),csp=h.get('content-security-policy');
+            if(!nonce||!csp?.includes("'nonce-"+nonce+"'"))throw Error('Fixture admission missing');
+            return <AspireSouthTestCalendar expectedOrigin="https://synthetic.example"/>;
+          }
+          TSX
+          cat > proxy.ts <<'TS'
+          import {NextRequest,NextResponse} from 'next/server';
+          import {createReviewCalendarPageGate,createReviewCalendarDocumentHandler} from './lib/calendar/stripe-test-page-gate';
+          const identity={siteId:'00000000-0000-4000-8000-000000000001',deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
+          const origin='https://synthetic.example';
+          const gate=createReviewCalendarPageGate({...identity,origin},identity);
+          export async function proxy(request:NextRequest){
+            // Loopback fixture mapping only; never use this mapping in a real mount.
+            const synthetic=new Request(origin+request.nextUrl.pathname+request.nextUrl.search,{method:request.method});
+            try{
+              const admission=gate(synthetic);
+              const h=new Headers(request.headers);
+              for(const name of ['x-nonce','content-security-policy'])h.delete(name);
+              for(const [name,value] of Object.entries(admission.renderHeaders))h.set(name,value);
+              const response=NextResponse.next({request:{headers:h}});
+              for(const [name,value] of Object.entries(admission.responseHeaders))response.headers.set(name,value);
+              return response;
+            }catch{
+              return createReviewCalendarDocumentHandler(gate,async()=>{throw Error('Fixture rejected')})(synthetic);
+            }
+          }
+          export const config={matcher:['/calendar/aspire-south']};
+          TS
+          cat > probe.cjs <<'NODE'
+          const assert=require('node:assert/strict'),cp=require('node:child_process'),path=require('node:path');
+          const cli=path.join(process.cwd(),'node_modules/next/dist/bin/next');
+          async function main(){
+            assert.equal(require('next/package.json').version,'16.5.0');
+            const build=cp.spawnSync(process.execPath,[cli,'build','--webpack'],{stdio:'inherit',timeout:180000});
+            assert.equal(build.status,0,'Actual Next fixture build failed');
+            const child=cp.spawn(process.execPath,[cli,'start','-H','127.0.0.1','-p','31337'],{stdio:'inherit'});
+            const url='http://127.0.0.1:31337/calendar/aspire-south';
+            const get=(suffix='',headers={})=>fetch(url+suffix,{headers,redirect:'manual',signal:AbortSignal.timeout(5000)});
+            try{
+              let first;
+              for(let i=0;i<60;i++){
+                try{first=await get();break;}catch{await new Promise(r=>setTimeout(r,500));}
+              }
+              assert.ok(first,'Loopback fixture did not start');
+              async function check(response){
+                assert.equal(response.status,200);
+                const csp=response.headers.get('content-security-policy')||'';
+                const nonce=/'nonce-([A-Za-z0-9+/=]+)'/.exec(csp)?.[1];
+                assert.ok(nonce&&nonce!=='attacker');
+                assert.match(csp,/'strict-dynamic'/);
+                assert.match(response.headers.get('cache-control')||'',/no-store/);
+                assert.equal(response.headers.get('referrer-policy'),'no-referrer');
+                const html=await response.text();
+                assert.match(html,/Sponsor a Day/);
+                assert.match(html,/synthetic players only/);
+                assert.doesNotMatch(html,/Family sharing/);
+                const scripts=html.match(/<script\b[^>]*>/gi)||[];
+                assert.ok(scripts.length>0,'No actual Next bootstrap scripts');
+                assert.ok(scripts.every(tag=>tag.includes('nonce="'+nonce+'"')),'Next emitted a script without the admitted nonce');
+                return nonce;
+              }
+              const a=await check(first);
+              const b=await check(await get('?checkout=verifying',{'x-nonce':'attacker','content-security-policy':"script-src 'nonce-attacker'"}));
+              assert.notEqual(a,b,'Nonce reused');
+              const rejected=await get('?view=family');
+              assert.equal(rejected.status,503);
+              assert.match(rejected.headers.get('cache-control')||'',/no-store/);
+              assert.equal(await rejected.text(),'TEST calendar unavailable.');
+              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,externalNetwork:false,sqlExecuted:false,providerCalls:0,hostedRouteMounted:false}));
+            }finally{child.kill('SIGTERM');}
+          }
+          main().catch(e=>{console.error(e.message);process.exitCode=1});
+          NODE
+          node_bin="$(command -v node)"
+          sudo -n unshare --net --fork bash -c '
+            set -euo pipefail
+            ip link set lo up
+            exec setpriv --reuid "$1" --regid "$2" --clear-groups env -i PATH="$3:/usr/bin:/bin" HOME="$4" TMPDIR="$4" TZ=UTC NEXT_TELEMETRY_DISABLED=1 "$5" "$4/probe.cjs"
+          ' _ "$(id -u)" "$(id -g)" "$(dirname "$node_bin")" "$fixture" "$node_bin"
       - name: Remove compiler scratch
         if: always()
         shell: bash
