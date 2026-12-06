@@ -73,15 +73,15 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
     entries.push([inventoryTestName,inventoryTest]);
     const browserName='candidate/lib/calendar/stripe-test-browser-calendar.ts';
     const browser=fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-browser-calendar.ts.txt'));
-    if(sha(browser)!=='46510569f1c7d4cf5996bfd6f4df11fc2fffa8b2e6720a5734ec50d6d489b471'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
+    if(sha(browser)!=='2e033f40f60feac1dd787edcd7e1d3a28a73fcf9073dcab5c4955440cd57d6c0'||entries.some(e=>e[0]===browserName))throw Error('Browser transport checksum or layout mismatch');
     entries.push([browserName,browser]);
     const browserTestName='browser-calendar.test.cjs';
     const browserTest=fs.readFileSync(path.join(path.dirname(manifestPath),browserTestName+'.txt'));
-    if(sha(browserTest)!=='37401c9bf3637fcdf4cdfbf85a11ad3073933577f5338dc29e1872ee124885a8'||entries.some(e=>e[0]===browserTestName))throw Error('Browser transport test checksum or layout mismatch');
+    if(sha(browserTest)!=='ff2f5f77776a67c17f2470e934f9c5b408e4f18c6a56349260d146733a12a6da'||entries.some(e=>e[0]===browserTestName))throw Error('Browser transport test checksum or layout mismatch');
     entries.push([browserTestName,browserTest]);
     const viewName='candidate/components/calendar/aspire-south-test-calendar.tsx';
     const view=fs.readFileSync(path.join(path.dirname(manifestPath),'aspire-south-test-calendar.tsx.txt'));
-    if(sha(view)!=='50a6925074fc4eca8854c6f3021b9193060bfed94f63c5a21b6a0e2cd5728ecb'||entries.some(e=>e[0]===viewName))throw Error('React donor view checksum or layout mismatch');
+    if(sha(view)!=='159f52c3ab3a99d1dad38cce24e3daa6fd177794d8ea25e10b1bdc647e4c479a'||entries.some(e=>e[0]===viewName))throw Error('React donor view checksum or layout mismatch');
     entries.push([viewName,view]);
     const settlementName = 'candidate/lib/calendar/stripe-test-settlement-pool.ts';
     const settlementSource = fs.readFileSync(path.join(path.dirname(manifestPath),'stripe-test-settlement-pool.ts.txt'));

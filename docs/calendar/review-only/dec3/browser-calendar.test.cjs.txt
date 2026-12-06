@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted}=require('./compiled/stripe-test-browser-calendar.js');
+const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted,reviewCalendarShare}=require('./compiled/stripe-test-browser-calendar.js');
 const {newCalendarCapability}=require('./compiled/stripe-test-donor-boundary.js');
 const origin='https://synthetic.example',route='/calendar/aspire-south',link=newCalendarCapability('link'),attempt=newCalendarCapability('attempt');
 const selection={days:[31,1],multiplier:5,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
@@ -121,5 +121,20 @@ test('persisted scope parser rejects nonboolean markers, malformed capabilities 
   tab.setItem(key,JSON.stringify(invalid));
   assert.throws(()=>openReviewCalendar(origin+route,origin,tab,()=>{}));
   assert.throws(()=>openReviewCalendar(origin+route+'#'+link,origin,tab,()=>assert.fail('must not consume fragment'),()=>assert.fail('must not rotate attempt')));
+ }
+});
+
+test('share content contains only issued donor capability; both languages open the same scoped calendar',()=>{
+ for(const lang of ['en','es']){
+  const value=reviewCalendarShare(origin,link,lang),u=new URL(value.url);
+  assert.equal(u.origin,origin);assert.equal(u.pathname,route);assert.equal(u.search,'');assert.equal(u.hash,'#'+link);
+  assert(!JSON.stringify(value).includes(attempt));assert.match(value.title,lang==='es'?/PRUEBA/:/TEST/);
+  const cap=openReviewCalendar(value.url,origin,store(),()=>{},()=>attempt);
+  assert.equal(cap.link,link);
+ }
+});
+test('share builder rejects attempt tokens, malformed links, noncanonical origins and unexpected languages',()=>{
+ for(const args of [[origin,attempt,'en'],[origin,'bad','en'],[origin,link,'fr'],['http://synthetic.example',link,'en'],[origin+'/',link,'en'],[origin+'?x=1',link,'en'],['https://user@synthetic.example',link,'en']]){
+  assert.throws(()=>reviewCalendarShare(...args));
  }
 });

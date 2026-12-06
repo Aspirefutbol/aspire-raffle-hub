@@ -18,6 +18,17 @@ export function newReviewBrowserAttempt(random:Pick<Crypto,'getRandomValues'>=gl
  if(bits)result+=alphabet[(acc<<(6-bits))&63];
  return 'aspa1_'+result;
 }
+// Review-only sharing of an already issued donor capability. Never mint a link
+// here, share an attempt capability, use a third-party QR service, or infer
+// authorization from the share action. Caller must provide the current origin.
+export function reviewCalendarShare(origin:string,link:string,language:'en'|'es'){
+ const site=new URL(origin);
+ if(site.protocol!=='https:'||site.origin!==origin||site.username||site.password||!valid('link',link)||(language!=='en'&&language!=='es'))throw bad();
+ const url=new URL(route,site.origin);
+ url.hash=link;
+ return {url:url.toString(),title:language==='es'?'[PRUEBA] Calendario de Aspire South':'[TEST] Aspire South calendar',
+ text:language==='es'?'Solo prueba con jugadores ficticios. No uses datos ni dinero reales. Puedes elegir Español en el calendario.':'Synthetic-player test only. Do not use real data or money.'};
+}
 // Fragment-only share links; never use a query token. Proposed tab-scoped
 // storage is a review decision: enables same-tab return but is readable by
 // same-origin JS. No localStorage, cookies, contact data, or checkout URL saved.
