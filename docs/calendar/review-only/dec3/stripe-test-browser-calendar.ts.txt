@@ -36,6 +36,16 @@ export async function renderReviewCalendarQr(canvas:HTMLCanvasElement,origin:str
  const value=reviewCalendarShare(origin,link,language);
  await encode(canvas,value.url,{width:280,margin:4,errorCorrectionLevel:'M'});
 }
+// The approved isolated origin must come from the independently reviewed
+// deployment pin via the server-rendered route, never the browser, query,
+// forwarded host headers or public environment defaults. Fail before accessing
+// any capability storage, rendering a QR, or sending a request.
+export function verifyReviewBrowserOrigin(expectedOrigin:unknown,actualOrigin:unknown,secureContext:unknown):string{
+ if(typeof expectedOrigin!=='string'||typeof actualOrigin!=='string'||secureContext!==true)throw bad();
+ const approved=new URL(expectedOrigin);
+ if(approved.protocol!=='https:'||approved.origin!==expectedOrigin||actualOrigin!==expectedOrigin||approved.username||approved.password)throw bad();
+ return approved.origin;
+}
 // Fragment-only share links; never use a query token. Proposed tab-scoped
 // storage is a review decision: enables same-tab return but is readable by
 // same-origin JS. No localStorage, cookies, contact data, or checkout URL saved.

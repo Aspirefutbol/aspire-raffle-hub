@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict');
-const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted,reviewCalendarShare,renderReviewCalendarQr}=require('./compiled/stripe-test-browser-calendar.js');
+const {openReviewCalendar,clearReviewCalendar,newReviewBrowserAttempt,createReviewBrowserCalendar,reviewCalendarAttemptStarted,markReviewCalendarAttemptStarted,reviewCalendarShare,renderReviewCalendarQr,verifyReviewBrowserOrigin}=require('./compiled/stripe-test-browser-calendar.js');
 const {newCalendarCapability}=require('./compiled/stripe-test-donor-boundary.js');
 const origin='https://synthetic.example',route='/calendar/aspire-south',link=newCalendarCapability('link'),attempt=newCalendarCapability('attempt');
 const selection={days:[31,1],multiplier:5,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
@@ -150,4 +150,10 @@ test('QR encoder receives only the issued donor URL with local rendering options
  await assert.rejects(renderReviewCalendarQr(canvas,'http://synthetic.example',link,'en',encode));
  assert.equal(calls.length,2);
  await assert.rejects(renderReviewCalendarQr(canvas,origin,link,'en',async()=>{throw Error('encoding failed');}));
+});
+
+// A same-origin browser by itself is not proof of the approved TEST site.
+test('browser admission requires exact independently pinned HTTPS origin and secure context',()=>{
+ assert.equal(verifyReviewBrowserOrigin(origin,origin,true),origin);
+ for(const args of [[undefined,origin,true],[origin,origin,false],[origin,origin,undefined],['https://other.example',origin,true],[origin,'https://other.example',true],[origin+'/',origin,true],[origin+'?x=1',origin,true],['http://synthetic.example','http://synthetic.example',true],['https://user@synthetic.example',origin,true]])assert.throws(()=>verifyReviewBrowserOrigin(...args));
 });
