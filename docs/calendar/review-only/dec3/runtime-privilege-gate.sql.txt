@@ -85,6 +85,9 @@ violations AS (
  UNION ALL SELECT 'unsafe role attributes',i.name FROM all_identities i JOIN pg_roles r ON r.oid=i.oid
  WHERE r.rolcanlogin<>i.is_login OR r.rolsuper OR r.rolbypassrls OR r.rolcreaterole
  OR r.rolcreatedb OR r.rolreplication
+ UNION ALL SELECT 'unexpected runtime connection budget',b.login_name
+ FROM bound b JOIN pg_roles r ON r.oid=b.login_oid
+ WHERE r.rolconnlimit<>CASE WHEN b.lane='expiry' THEN 2 ELSE 4 END
  UNION ALL SELECT 'unexpected role membership',i.name||' -> '||r.rolname
  FROM all_identities i CROSS JOIN pg_roles r
  WHERE i.oid IS NOT NULL AND r.oid<>i.oid AND pg_has_role(i.oid,r.oid,'MEMBER')

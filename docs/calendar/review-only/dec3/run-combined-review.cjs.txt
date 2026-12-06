@@ -125,7 +125,8 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
       ['donor-runtime-privilege-review.sql','0ef31e0aa26cbda526e76ed278cc3b404574bffaeb6e74eb117020c6ac81990a'],
       ['financial-expiry-runtime-privilege-review.sql','cdd88dc914627ec24315f7abe3e991a745abc2abb79cc69ae269cb1f800fca02'],
       ['donor-inventory-review.sql','f4e174045a8d00a22a8e7a32d2e1d974cde8c667b94b9489d4e2d2f0632e105c'],
-      ['runtime-privilege-gate.sql','96812f7e0e6c3c12150742cd80d380b749606a76cb9378de74eeccad8f200dd2']
+      ['runtime-connection-budget-review.sql','b0ba0a0b73d9e43dc29167f209870aaa4d8cc4554f57712dd045de7ffd3cedbd'],
+      ['runtime-privilege-gate.sql','8224b7f136af0ec17b27de74309ea361126af84cbeae1840c7cd0328b23162bd']
     ];
     for (const [name,digest] of reviewSql) {
       const data=fs.readFileSync(path.join(path.dirname(manifestPath),name+'.txt'));
@@ -182,7 +183,7 @@ function scanReviewCredentials(entries) {
   ];
   if (rules.some(([,pattern],i)=>!pattern.test(fixtures[i]) ||
       pattern.test('process.env.STRIPE_SECRET_KEY'))) throw Error('Credential scan self-check failed');
-  if (entries.length !== 67) throw Error('Credential scan requires exact combined review entries');
+  if (entries.length !== 68) throw Error('Credential scan requires exact combined review entries');
   const counts=Object.fromEntries(rules.map(([name])=>[name,0]));
   for(const [,data] of entries) {
     const value=new TextDecoder('utf-8',{fatal:true}).decode(data);

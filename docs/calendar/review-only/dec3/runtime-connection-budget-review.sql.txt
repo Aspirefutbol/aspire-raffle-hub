@@ -1,0 +1,50 @@
+-- REVIEW ONLY / NOT A MIGRATION. DO NOT EXECUTE before independent exact-diff approval.
+-- Proposed aggregate direct-connection budget for the four dedicated TEST login roles.
+-- Per warm runtime pool max=2; process count is not bounded by that setting.
+-- Proposed role limits: donor 4, rate 4, financial 4, expiry 2 (nominal 14 total).
+-- PostgreSQL role connection limits are approximate under concurrent login and do
+-- not replace an upstream pooler or hard platform concurrency limit. They do not
+-- apply to superusers; do not share credentials or use a privileged pooler login.
+-- Confirm isolated cluster identity, available capacity, reserve for administrative
+-- recovery, direct role authentication, and an independently approved load plan first.
+-- Never run against a shared/production cluster. No role creation or password changes.
+BEGIN;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '15s';
+DO $budget_preflight$
+DECLARE n text; o oid;
+BEGIN
+ FOREACH n IN ARRAY ARRAY['calendar_test_donor_runtime','calendar_test_rate_runtime','calendar_test_financial_runtime','calendar_test_expiry_runtime'] LOOP
+  o := to_regrole(n)::oid;
+  IF o IS NULL OR NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.oid=o
+    AND r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolbypassrls
+    AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication)
+    OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=o OR m.roleid=o)
+    OR EXISTS (SELECT 1 FROM pg_database d WHERE d.datdba=o)
+    OR EXISTS (SELECT 1 FROM pg_namespace s WHERE s.nspowner=o)
+    OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relowner=o)
+    OR EXISTS (SELECT 1 FROM pg_proc f WHERE f.proowner=o)
+  THEN RAISE EXCEPTION 'Unsafe connection budget identity'; END IF;
+ END LOOP;
+END
+$budget_preflight$;
+ALTER ROLE calendar_test_donor_runtime CONNECTION LIMIT 4;
+ALTER ROLE calendar_test_rate_runtime CONNECTION LIMIT 4;
+ALTER ROLE calendar_test_financial_runtime CONNECTION LIMIT 4;
+ALTER ROLE calendar_test_expiry_runtime CONNECTION LIMIT 2;
+DO $budget_check$
+BEGIN
+ IF EXISTS (SELECT 1 FROM (VALUES
+   ('calendar_test_donor_runtime',4),('calendar_test_rate_runtime',4),
+   ('calendar_test_financial_runtime',4),('calendar_test_expiry_runtime',2)
+  ) v(name,cap) LEFT JOIN pg_roles r ON r.rolname=v.name
+  WHERE r.oid IS NULL OR r.rolconnlimit<>v.cap)
+ THEN RAISE EXCEPTION 'Unexpected runtime connection budget'; END IF;
+END
+$budget_check$;
+ROLLBACK;
+-- Mandatory later tests: two independent worker processes, role-specific
+-- connection exhaustion, bounded failure without false PAID or acknowledgment,
+-- recovery after disconnect, and financial/expiry capacity during donor load.
+-- Actual admission limit, pooled identity and total cluster headroom are unverified.

@@ -416,7 +416,7 @@ jobs:
           async function main(){
             const {dir,index}=require(loader).exportReview(manifest);
             try{
-              assert.equal(index.files.length,67);
+              assert.equal(index.files.length,68);
               const root=path.join(process.cwd(),'exact-source');
               const sources=[];
               for(const record of index.files){
