@@ -24,6 +24,10 @@ DECLARE pin calendar_private.review_pilot_pin;
  expiry timestamptz;
  inserted integer;
 BEGIN
+ -- The post-lock existence check must see a competing committed batch.
+ -- A transaction-wide older snapshot could otherwise miss that batch.
+ IF current_setting('transaction_isolation')<>'read committed'
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
  IF p_org IS NULL OR p_campaign IS NULL OR p_scope IS NULL
   OR p_participants IS NULL OR array_ndims(p_participants)<>1
   OR array_lower(p_participants,1)<>1 OR cardinality(p_participants)<>4
@@ -82,5 +86,7 @@ REVOKE ALL ON FUNCTION calendar_private.issue_initial_test_links_review(uuid,uui
 ROLLBACK;
 -- Later synthetic acceptance: wrong pin, repeated/duplicate digests, foreign
 -- participant, repeated player, disabled player/campaign, prior links, two
--- concurrent batches, interrupted COMMIT and denial for all runtime/API roles.
+-- concurrent batches, repeatable-read rejection, interrupted COMMIT and
+-- denial for all runtime/API roles. Operator transaction must use READ COMMITTED
+-- and independently set bounded lock/statement timeouts before invocation.
 -- Verify all four persisted digest bindings and expiry.
