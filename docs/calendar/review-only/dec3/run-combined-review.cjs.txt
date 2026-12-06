@@ -139,6 +139,98 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
       entries.push(['sql-review/'+name,data]);
     }
   }
+  // Dec 6 exact application noUncheckedIndexedAccess correction. Apply ONLY
+  // after all historical source and sidecar checksums above have verified.
+  // Preserve the frozen 42-entry manifest. Exported inventory records the
+  // resulting byte hashes; this explicit review-only diff is commit-pinned.
+  if (expected === EXPECTED) {
+    const strictIndexCorrections = {
+      "candidate/lib/calendar/stripe-test-donor-boundary.ts": [
+        [
+          "if(r.rows.length!==1)throw unavailable();const v=r.rows[0].value;",
+          "const row=r.rows[0];if(r.rows.length!==1||!row)throw unavailable();const v=row.value;"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-donor-inventory.ts": [
+        [
+          "if(result.rows.length!==1)throw invalid();\n    return isAttempt?parseReviewDonorAttempt(result.rows[0].value):parseReviewDonorInventory(result.rows[0].value);",
+          "const row=result.rows[0];if(result.rows.length!==1||!row)throw invalid();\n    return isAttempt?parseReviewDonorAttempt(row.value):parseReviewDonorInventory(row.value);"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-donor-pool-mount.ts": [
+        [
+          "if(rows.length!==1||r.active_role",
+          "if(rows.length!==1||!r||r.active_role"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-donor-rate.ts": [
+        [
+          "const [a,b]=checks;",
+          "const [a,b]=checks;\n   if(!a||!b)throw Error('Invalid rate admission');"
+        ],
+        [
+          "if(result.rows.length!==1||typeof result.rows[0].admitted!=='boolean')throw Error('Rate result unavailable');\n   return result.rows[0].admitted;",
+          "const row=result.rows[0];\n   if(result.rows.length!==1||!row||typeof row.admitted!=='boolean')throw Error('Rate result unavailable');\n   return row.admitted;"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-durable-reconcile.ts": [
+        [
+          "if(result.rows.length!==1)throw unavailable();\n      const value=result.rows[0].value",
+          "const row=result.rows[0];if(result.rows.length!==1||!row)throw unavailable();\n      const value=row.value"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-financial-http.ts": [
+        [
+          "?.split(';')[0].trim()",
+          "?.split(';')[0]?.trim()"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-financial-store.ts": [
+        [
+          "if (result.rows.length !== 1) throw unavailable();\n        const r = result.rows[0].value",
+          "const row = result.rows[0];\n        if (result.rows.length !== 1 || !row) throw unavailable();\n        const r = row.value"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-netlify-donor-adapter.ts": [
+        [
+          "if(mapped){const a=parseInt(mapped[1],16),b=parseInt(mapped[2],16);",
+          "if(mapped){const [,hi,lo]=mapped;if(hi===undefined||lo===undefined)throw Error('Invalid ingress');const a=parseInt(hi,16),b=parseInt(lo,16);"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-postgres-store.ts": [
+        [
+          "if(r.rows.length!==1)throw unavailable();return parse(r.rows[0].value);",
+          "const row=r.rows[0];if(r.rows.length!==1||!row)throw unavailable();return parse(row.value);"
+        ],
+        [
+          "if(r.rows.length!==1)throw unavailable();return parse(r.rows[0].value).state;",
+          "const row=r.rows[0];if(r.rows.length!==1||!row)throw unavailable();return parse(row.value).state;"
+        ]
+      ],
+      "candidate/lib/calendar/stripe-test-settlement-pool.ts": [
+        [
+          "if(rows.length!==1||r.active_role",
+          "if(rows.length!==1||!r||r.active_role"
+        ]
+      ],
+      "donor-rate.test.cjs": [
+        [
+          "test('identity is injected from trusted ingress, not extracted from spoofable header'",
+          "test('sparse admission and response arrays are rejected without unsafe fallback',async()=>{const f=fixture();await assert.rejects(f.ingress.admit(Array(2)),/Invalid rate admission/);assert.equal(f.calls.length,0);await assert.rejects(create({query:async()=>({rows:Array(1)})},async()=>id).admit(pre),/Rate result unavailable/);});\ntest('identity is injected from trusted ingress, not extracted from spoofable header'"
+        ]
+      ]
+    };
+    for (const [name, edits] of Object.entries(strictIndexCorrections)) {
+      const index = entries.findIndex(e=>e[0]===name);
+      if(index<0||entries.filter(e=>e[0]===name).length!==1)throw Error('Strict-index overlay entry mismatch: '+name);
+      let value=entries[index][1].toString('utf8');
+      for(const [before,after] of edits){
+        if(value.split(before).length!==2)throw Error('Strict-index overlay anchor mismatch: '+name);
+        value=value.replace(before,after);
+      }
+      entries[index]=[name,Buffer.from(value,'utf8')];
+    }
+  }
   return entries;
 }
 // Reviewer export is derived from the same exact loader as CI, including all
@@ -228,7 +320,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     // Whitelist environment; no inherited Stripe/DB credentials, NODE_OPTIONS or proxy.
     const env = { PATH: path.dirname(process.execPath), HOME: temp, TMPDIR: temp, TZ: 'UTC', LANG:'C.UTF-8' };
     const child = args => cp.spawnSync(process.execPath,args,{cwd:temp,env,stdio:'inherit',timeout:120000});
-    const compile = child([tsc,'--strict','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
+    const compile = child([tsc,'--strict','--noUncheckedIndexedAccess','--noEmitOnError','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node','--typeRoots',types,'--rootDir','candidate/lib/calendar','--outDir','compiled',...sources]);
     if (compile.error || compile.status !== 0) return {status:'COMPILE_FAILED',sources:sources.length,tests:tests.length};
     // Compile the actual exported TSX against the repository-pinned React
     // declarations, without loading React, building Next or mounting a route.
@@ -236,7 +328,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     if(expected===EXPECTED){
       const view='candidate/components/calendar/aspire-south-test-calendar.tsx';
       if(!entries.some(e=>e[0]===view)||!fs.existsSync(path.join(types,'react','index.d.ts')))throw Error('Missing exact React view or real @types/react declarations');
-      const viewCompile=child([tsc,'--strict','--noEmit','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node,react','--typeRoots',types,'--baseUrl',path.dirname(types),'--jsx','react-jsx',view,'candidate/components/calendar/aspire-south-test-entry.tsx',...sources]);
+      const viewCompile=child([tsc,'--strict','--noUncheckedIndexedAccess','--noEmit','--target','ES2022','--module','commonjs','--moduleResolution','node','--lib','ES2022,DOM,DOM.Iterable','--types','node,react','--typeRoots',types,'--baseUrl',path.dirname(types),'--jsx','react-jsx',view,'candidate/components/calendar/aspire-south-test-entry.tsx',...sources]);
       if(viewCompile.error||viewCompile.status!==0)return {status:'REACT_TYPECHECK_FAILED',sources:sources.length,tests:tests.length,reactViewTypechecked:false,sqlExecuted:false};
       reactViewTypechecked=true;
     }
