@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {createReviewCalendarPageGate} from './stripe-test-page-gate';
 import {createReviewNetlifyDonorMount,donorMountPaths} from './stripe-test-donor-pool-mount';
 import {createReviewSettlementComposition} from './stripe-test-settlement-pool';
 import type {PlatformContext} from './stripe-test-netlify-donor-adapter';
@@ -152,21 +153,22 @@ export function createReviewPgFactory(Pool:PgConstructor):Factory {
  * This does not provision, deploy, or prove a real site's isolation.
  */
 export type ReviewDeploymentPin=Readonly<{
- mode:'isolated-test';siteId:string;siteOrigin:string;databaseHost:string;
+ mode:'isolated-test';siteId:string;deployId:string;commitSha:string;siteOrigin:string;databaseHost:string;
  databaseName:string;databaseCaSha256:string;accountId:string;markerPriceId:string;
  // Synthetic campaign and four participants selected independently of runtime input.
  expiryPilot:Readonly<{campaignId:string;participantIds:readonly string[]}>;
 }>;
 export async function createReviewPinnedCalendarEntrypoint(
  Pool:PgConstructor,pin:ReviewDeploymentPin,endpoint:Endpoint,
- input:AccountBoundStripeTestConfig,webhookSecret:string,siteId:string,rateKey:Uint8Array
+ input:AccountBoundStripeTestConfig,webhookSecret:string,
+ observed:Parameters<typeof createReviewCalendarPageGate>[1],rateKey:Uint8Array
 ){
  // Fail before constructing any pools. In a real entrypoint the reviewed
  // pins must be independent of environment-provided connection parameters.
  // Bind the exact reviewed TLS trust bundle, not merely a matching hostname.
  // Disallow a custom provider fetch in this entrypoint; test injection
  // belongs exclusively in the lower-level offline composition.
- if(!pin||pin.mode!=='isolated-test'||pin.siteId!==siteId||
+ if(!pin||pin.mode!=='isolated-test'||pin.siteId!==observed?.siteId||
     pin.siteOrigin!==input.siteOrigin||pin.databaseHost!==endpoint.host||
     pin.databaseName!==endpoint.database||typeof endpoint.ca!=='string'||
     typeof pin.databaseCaSha256!=='string'||!/^[0-9a-f]{64}$/.test(pin.databaseCaSha256)||
@@ -175,6 +177,13 @@ export async function createReviewPinnedCalendarEntrypoint(
     pin.markerPriceId!==input.providerScope?.markerPriceId||input.request!==undefined||
     typeof pin.databaseHost!=='string'||typeof pin.databaseName!=='string'||
     typeof pin.accountId!=='string'||typeof pin.markerPriceId!=='string')throw unavailable();
+ // One reviewed identity for donor HTML and the API/worker process. The
+ // observed identity must be acquired from trusted platform configuration,
+ // not copied from the pin or synthesized from an HTTP request. Reject
+ // deployment/commit drift before allocating any provider or DB resource.
+ let pageGate:ReturnType<typeof createReviewCalendarPageGate>;
+ try{pageGate=createReviewCalendarPageGate({siteId:pin.siteId,deployId:pin.deployId,commitSha:pin.commitSha,origin:pin.siteOrigin},observed);}
+ catch{throw unavailable();}
  // A syntactically valid but unrelated four-player campaign must not be
  // selectable by the scheduler. Bind it to the independently reviewed pin.
  const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -187,7 +196,7 @@ export async function createReviewPinnedCalendarEntrypoint(
    providerScope:{accountId:pin.accountId,markerPriceId:pin.markerPriceId}},
   webhookSecret,pin.siteId,new Uint8Array(rateKey));
  return {
-  handle:runtime.handle,close:runtime.close,
+  handle:runtime.handle,close:runtime.close,pageGate,
   // No scheduler-supplied campaign or participant parameters cross this boundary.
   createExpiryWorker:()=>runtime.createExpiryWorker(pilot)
  };
