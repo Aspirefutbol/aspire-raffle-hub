@@ -1,0 +1,86 @@
+-- REVIEW ONLY / NOT A MIGRATION. No execution until independent exact-diff approval.
+-- Initial four-player TEST capability issuance, offline approved operator only.
+-- Requires immutable pilot pin, verified fictional fixtures, isolated DB identity
+-- and separate operator authorization. No HTTP endpoint or new grants.
+-- Generate four independent capabilities outside SQL using newCalendarCapability
+-- and calendarCapabilityDigest('link', token); bind digests as parameters only.
+-- Never persist or log raw tokens. Deliver fragment-only URLs via approved secure
+-- operator channel ONLY after unambiguous COMMIT. On unknown commit, do not
+-- deliver or retry issuance: reconcile the four digests first. Lost capabilities
+-- require separately reviewed revocation/rotation; never overwrite.
+BEGIN;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '15s';
+CREATE FUNCTION calendar_private.issue_initial_test_links_review(
+ p_org uuid,p_campaign uuid,p_participants uuid[],p_digests text[],p_scope text)
+RETURNS integer LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $issue$
+DECLARE pin calendar_private.review_pilot_pin;
+ c public.campaigns;
+ cp public.campaign_participants;
+ participant uuid;
+ player_ids uuid[] := ARRAY[]::uuid[];
+ checked_at timestamptz;
+ expiry timestamptz;
+ inserted integer;
+BEGIN
+ IF p_org IS NULL OR p_campaign IS NULL OR p_scope IS NULL
+  OR p_participants IS NULL OR array_ndims(p_participants)<>1
+  OR array_lower(p_participants,1)<>1 OR cardinality(p_participants)<>4
+  OR array_position(p_participants,NULL) IS NOT NULL
+  OR p_digests IS NULL OR array_ndims(p_digests)<>1
+  OR array_lower(p_digests,1)<>1 OR cardinality(p_digests)<>4
+  OR EXISTS(SELECT 1 FROM unnest(p_digests) d(v) WHERE v IS NULL OR v !~ '^[0-9a-f]{64}$')
+  OR (SELECT count(DISTINCT v) FROM unnest(p_digests) d(v))<>4
+  OR (SELECT count(DISTINCT v) FROM unnest(p_participants) d(v))<>4
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO pin FROM calendar_private.review_pilot_pin WHERE singleton;
+ IF NOT FOUND OR pin.organization_id<>p_org OR pin.campaign_id<>p_campaign
+  OR pin.provider_scope<>p_scope OR NOT (pin.participant_ids @> p_participants
+  AND pin.participant_ids <@ p_participants)
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO c FROM public.campaigns WHERE id=p_campaign AND organization_id=p_org FOR SHARE;
+ IF NOT FOUND OR c.campaign_type NOT IN ('calendar','sponsor_a_day')
+  OR c.status<>'ACTIVE' OR c.archived_at IS NOT NULL
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ -- Same order as reserve: campaign -> participant -> player SHARE -> link.
+ -- Sort multi-participant locks; prevent concurrent initial issuance.
+ FOR participant IN SELECT v FROM unnest(p_participants) d(v) ORDER BY v LOOP
+  SELECT * INTO cp FROM public.campaign_participants WHERE id=participant
+   AND organization_id=p_org AND campaign_id=p_campaign FOR UPDATE;
+  IF NOT FOUND OR cp.status<>'active' OR cp.player_id=ANY(player_ids)
+  THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+  PERFORM 1 FROM public.players WHERE id=cp.player_id AND organization_id=p_org
+   AND status='active' AND archived_at IS NULL FOR SHARE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+  player_ids:=array_append(player_ids,cp.player_id);
+ END LOOP;
+ PERFORM 1 FROM calendar_private.campaign_config WHERE organization_id=p_org
+  AND campaign_id=p_campaign AND enabled FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ checked_at:=clock_timestamp();
+ IF c.starts_at IS NULL OR c.sales_close_at IS NULL OR checked_at<c.starts_at
+  OR c.sales_close_at<=checked_at+interval '1 hour'
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ expiry:=least(c.sales_close_at,checked_at+interval '24 hours');
+ -- Initial issuance only. Even expired/revoked prior links block this path.
+ IF EXISTS(SELECT 1 FROM calendar_private.checkout_links WHERE organization_id=p_org
+  AND campaign_id=p_campaign AND participant_id=ANY(p_participants))
+ THEN RAISE EXCEPTION 'TEST issuance unavailable' USING ERRCODE='42501'; END IF;
+ INSERT INTO calendar_private.checkout_links(link_digest,organization_id,campaign_id,participant_id,expires_at)
+ SELECT p_digests[i],p_org,p_campaign,p_participants[i],expiry
+ FROM generate_series(1,4) g(i);
+ GET DIAGNOSTICS inserted=ROW_COUNT;
+ IF inserted<>4 THEN RAISE EXCEPTION 'TEST issuance unavailable'; END IF;
+ RETURN inserted;
+END;
+$issue$;
+REVOKE ALL ON FUNCTION calendar_private.issue_initial_test_links_review(uuid,uuid,uuid[],text[],text)
+ FROM PUBLIC,anon,authenticated,service_role;
+-- No grant to any runtime or definer role. Separate operator identity and
+-- required privileges must be reviewed; no broad service-role use.
+ROLLBACK;
+-- Later synthetic acceptance: wrong pin, repeated/duplicate digests, foreign
+-- participant, repeated player, disabled player/campaign, prior links, two
+-- concurrent batches, interrupted COMMIT and denial for all runtime/API roles.
+-- Verify all four persisted digest bindings and expiry.
