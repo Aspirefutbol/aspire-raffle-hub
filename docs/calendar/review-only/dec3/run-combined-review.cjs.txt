@@ -126,8 +126,8 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
       ['financial-expiry-runtime-privilege-review.sql','cdd88dc914627ec24315f7abe3e991a745abc2abb79cc69ae269cb1f800fca02'],
       ['donor-inventory-review.sql','f4e174045a8d00a22a8e7a32d2e1d974cde8c667b94b9489d4e2d2f0632e105c'],
       ['runtime-connection-budget-review.sql','b0ba0a0b73d9e43dc29167f209870aaa4d8cc4554f57712dd045de7ffd3cedbd'],
-      ['initial-test-links-review.sql','5bb6dc86707394fa7083d4cf15444c65e2a3f90c4ef0a04f81bed2bee0c97955'],
-      ['runtime-privilege-gate.sql','b35d4a59ce168e46a73f91d926ef2d1cb6f6047c08d7c4723212dfb3893bf690']
+      ['initial-test-links-review.sql','1511582626eb4528bc8025d70fd099ed476f575f65955c992fec583ab5bc69b7'],
+      ['runtime-privilege-gate.sql','652d8b35aa677279a6d52a5912a56531d8314c091c7e0da234b6e767fca3e7cb']
     ];
     for (const [name,digest] of reviewSql) {
       const data=fs.readFileSync(path.join(path.dirname(manifestPath),name+'.txt'));

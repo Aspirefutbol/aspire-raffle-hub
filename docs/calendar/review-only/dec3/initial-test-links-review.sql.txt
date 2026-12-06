@@ -83,6 +83,53 @@ REVOKE ALL ON FUNCTION calendar_private.issue_initial_test_links_review(uuid,uui
  FROM PUBLIC,anon,authenticated,service_role;
 -- No grant to any runtime or definer role. Separate operator identity and
 -- required privileges must be reviewed; no broad service-role use.
+-- Emergency single-link revocation. Separate reviewed offline operator only.
+-- Does NOT cancel attached Stripe sessions or settle reservations. Existing
+-- payment events and expiry reconciliation must remain active; a checkout
+-- already committed before revocation may still settle. Never delete history.
+CREATE FUNCTION calendar_private.revoke_test_link_review(
+ p_org uuid,p_campaign uuid,p_participant uuid,p_digest text,p_scope text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path='' AS $revoke$
+DECLARE pin calendar_private.review_pilot_pin;
+ cp public.campaign_participants;
+ l calendar_private.checkout_links;
+ changed integer;
+BEGIN
+ IF current_setting('transaction_isolation')<>'read committed'
+  OR p_org IS NULL OR p_campaign IS NULL OR p_participant IS NULL
+  OR p_scope IS NULL OR p_digest IS NULL OR p_digest !~ '^[0-9a-f]{64}$'
+ THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO pin FROM calendar_private.review_pilot_pin WHERE singleton;
+ IF NOT FOUND OR pin.organization_id<>p_org OR pin.campaign_id<>p_campaign
+  OR pin.provider_scope<>p_scope OR NOT (p_participant=ANY(pin.participant_ids))
+ THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ -- Same lock order as donor reservation and initial issuance. Revocation
+ -- must remain possible after the sales window, or player deactivation.
+ PERFORM 1 FROM public.campaigns WHERE id=p_campaign AND organization_id=p_org FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO cp FROM public.campaign_participants WHERE id=p_participant
+  AND organization_id=p_org AND campaign_id=p_campaign FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM public.players WHERE id=cp.player_id AND organization_id=p_org FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO l FROM calendar_private.checkout_links WHERE link_digest=p_digest
+  AND organization_id=p_org AND campaign_id=p_campaign AND participant_id=p_participant FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'TEST revocation unavailable' USING ERRCODE='42501'; END IF;
+ -- Idempotent retry, including ambiguous commit recovery: preserve original
+ -- timestamp, satisfy the revoke-only trigger, never update another link.
+ IF l.revoked_at IS NOT NULL THEN RETURN true; END IF;
+ UPDATE calendar_private.checkout_links SET revoked_at=clock_timestamp()
+ WHERE id=l.id AND revoked_at IS NULL;
+ GET DIAGNOSTICS changed=ROW_COUNT;
+ IF changed<>1 THEN RAISE EXCEPTION 'TEST revocation unavailable'; END IF;
+ RETURN true;
+END;
+$revoke$;
+REVOKE ALL ON FUNCTION calendar_private.revoke_test_link_review(uuid,uuid,uuid,text,text)
+ FROM PUBLIC,anon,authenticated,service_role;
+-- No grant to runtime or definer roles. No rotation, reissuance, or raw link
+-- generation through this routine. Review the operator identity and narrow
+-- effective privileges before applying. A lost link stays revoked.
 ROLLBACK;
 -- Later synthetic acceptance: wrong pin, repeated/duplicate digests, foreign
 -- participant, repeated player, disabled player/campaign, prior links, two
@@ -90,3 +137,7 @@ ROLLBACK;
 -- denial for all runtime/API roles. Operator transaction must use READ COMMITTED
 -- and independently set bounded lock/statement timeouts before invocation.
 -- Verify all four persisted digest bindings and expiry.
+-- Revocation acceptance: wrong pin/digest/participant denial, expired or
+-- deactivated link revocation, concurrent reserve vs revoke, idempotent retry,
+-- unchanged other links and committed financial facts, runtime/API denial.
+-- Confirm already attached sessions reconcile rather than being assumed canceled.

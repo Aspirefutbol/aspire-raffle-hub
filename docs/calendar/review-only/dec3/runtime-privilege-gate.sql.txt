@@ -116,21 +116,23 @@ violations AS (
  OR NOT coalesce('search_path=""'=ANY(p.proconfig),false)
  UNION ALL SELECT 'missing initial issuance routine','calendar_private.issue_initial_test_links_review'
  WHERE to_regprocedure('calendar_private.issue_initial_test_links_review(uuid,uuid,uuid[],text[],text)') IS NULL
- UNION ALL SELECT 'unsafe initial issuance routine',p.oid::regprocedure::text FROM routines p
- WHERE p.proname='issue_initial_test_links_review' AND (p.prosecdef
+ UNION ALL SELECT 'missing revocation routine','calendar_private.revoke_test_link_review'
+ WHERE to_regprocedure('calendar_private.revoke_test_link_review(uuid,uuid,uuid,text,text)') IS NULL
+ UNION ALL SELECT 'unsafe operator link routine',p.oid::regprocedure::text FROM routines p
+ WHERE p.proname IN ('issue_initial_test_links_review','revoke_test_link_review') AND (p.prosecdef
  OR NOT coalesce('search_path=""'=ANY(p.proconfig),false))
- UNION ALL SELECT 'unexpected definer issuance execution',i.name FROM all_identities i CROSS JOIN routines p
- WHERE i.oid IS NOT NULL AND p.proname='issue_initial_test_links_review'
+ UNION ALL SELECT 'unexpected runtime or definer link operation execution',i.name FROM all_identities i CROSS JOIN routines p
+ WHERE i.oid IS NOT NULL AND p.proname IN ('issue_initial_test_links_review','revoke_test_link_review')
  AND has_function_privilege(i.oid,p.oid,'EXECUTE')
  UNION ALL SELECT 'unexpected API execution',a.rolname||' -> '||p.oid::regprocedure::text
  FROM api_roles a CROSS JOIN routines p
  WHERE (p.oid IN(SELECT fn_oid FROM resolved)
- OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout','issue_initial_test_links_review'))
+ OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout','issue_initial_test_links_review','revoke_test_link_review'))
  AND has_function_privilege(a.oid,p.oid,'EXECUTE')
  UNION ALL SELECT 'PUBLIC routine execution',p.oid::regprocedure::text FROM routines p
  CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl
  WHERE (p.oid IN(SELECT fn_oid FROM resolved)
- OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout','issue_initial_test_links_review'))
+ OR p.proname IN ('confirm_test_checkout_paid','expire_test_checkout','issue_initial_test_links_review','revoke_test_link_review'))
  AND acl.grantee=0 AND acl.privilege_type='EXECUTE'
  UNION ALL SELECT 'direct runtime relation privilege',b.login_name||' -> '||t.nspname||'.'||t.relname||' / '||v.priv
  FROM bound b CROSS JOIN protected_tables t
