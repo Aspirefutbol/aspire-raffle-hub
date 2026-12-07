@@ -535,12 +535,18 @@ jobs:
             fs.copyFileSync(path.join(trial,name),path.join(fixture,name),fs.constants.COPYFILE_EXCL);
           NODE
           cd "$fixture"
-          # Exact audited graph in disposable scratch; no application installation.
-          env -i PATH="$PATH" HOME="$fixture" npm ci --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$fixture/user.npmrc" --globalconfig="$fixture/global.npmrc" > install.stdout 2> install.stderr || { echo 'Framework fixture installation failed'; exit 1; }
-          cp -a "$REVIEW_SCRATCH/node_modules/typescript" node_modules/
-          mkdir -p node_modules/@types
-          cp -a "$REVIEW_SCRATCH/node_modules/@types/." node_modules/@types/
-          cp -a "$REVIEW_SCRATCH/node_modules/undici-types" "$REVIEW_SCRATCH/node_modules/csstype" node_modules/
+          # Exact locked graph including build-time CSS tooling, disposable scratch
+          # only; all lifecycle scripts disabled. Production audit above does not
+          # imply dev-tool audit clearance. No application installation.
+          env -i PATH="$PATH" HOME="$fixture" npm ci --include=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$fixture/user.npmrc" --globalconfig="$fixture/global.npmrc" > install.stdout 2> install.stderr || { echo 'Framework/CSS fixture installation failed'; exit 1; }
+          node - <<'NODE'
+          const assert=require('node:assert/strict'),fs=require('node:fs');
+          const graph=JSON.parse(fs.readFileSync('package-lock.json','utf8')).packages;
+          for(const [name,version] of Object.entries({'next':'16.5.0','sonner':'2.0.7','tailwindcss':'4.3.3','@tailwindcss/postcss':'4.3.3','typescript':'5.9.3'})){
+            assert.equal(graph['node_modules/'+name]?.version,version,'Locked '+name);
+            assert.equal(JSON.parse(fs.readFileSync('node_modules/'+name+'/package.json','utf8')).version,version,'Installed '+name);
+          }
+          NODE
           node - "$REVIEW_SCRATCH/run-combined-review.cjs" "$GITHUB_WORKSPACE/docs/calendar/review-only/dec3/combined-source-candidate.json" <<'NODE'
           const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
           const [loader,manifest]=process.argv.slice(2);
@@ -577,15 +583,15 @@ jobs:
           # checks framework/header precedence without modifying the repository config.
           cp "$GITHUB_WORKSPACE/next.config.ts" next.config.ts
           mkdir -p app/calendar/aspire-south
-          # Disposable test fixture for the existing route, not a second product.
-          # The real layout, Netlify and real origin are not copied.
-          # The original session proxy and its dependencies are copied below.
-          cat > app/layout.tsx <<'TSX'
-          import type {ReactNode} from 'react';
-          export default function Layout({children}:{children:ReactNode}){
-            return <html lang="en"><body>{children}</body></html>;
-          }
-          TSX
+          # Copy actual root layout, global stylesheet and build-time CSS config
+          # without modifying any application file. Netlify and real origin
+          # are still not mounted; original session proxy is copied below.
+          cp "$GITHUB_WORKSPACE/app/layout.tsx" app/layout.tsx
+          cp "$GITHUB_WORKSPACE/app/globals.css" app/globals.css
+          cp "$GITHUB_WORKSPACE/postcss.config.mjs" postcss.config.mjs
+          cmp "$GITHUB_WORKSPACE/app/layout.tsx" app/layout.tsx
+          cmp "$GITHUB_WORKSPACE/app/globals.css" app/globals.css
+          cmp "$GITHUB_WORKSPACE/postcss.config.mjs" postcss.config.mjs
           cat > app/calendar/aspire-south/page.tsx <<'TSX'
           import {headers} from 'next/headers';
           import {AspireSouthTestCalendar} from '../../../components/calendar/aspire-south-test-calendar';
@@ -753,6 +759,24 @@ jobs:
                 assert.match(html,/Sponsor a Day/);
                 assert.match(html,/synthetic players only/);
                 assert.doesNotMatch(html,/Family sharing/);
+                assert.match(html,/<body\b[^>]*class="[^"]*\bmin-h-dvh\b/,'Actual root body class missing');
+                assert.match(html,/<title>Raffle Hub<\/title>/,'Actual root metadata missing');
+                assert.match(html,/name="viewport" content="width=device-width, initial-scale=1"/,'Actual viewport missing');
+                const cssLinks=(html.match(/<link\b[^>]*>/g)||[]).filter(tag=>/\brel="stylesheet"/.test(tag));
+                assert.ok(cssLinks.length,'No compiled root CSS linked');
+                let css='';
+                for(const tag of cssLinks){
+                  const href=/\bhref="([^"]+)"/.exec(tag)?.[1];
+                  assert.ok(href,'Stylesheet URL missing');
+                  const target=new URL(href,url);
+                  assert.equal(target.origin,new URL(url).origin,'Unexpected external stylesheet');
+                  assert.ok(target.pathname.startsWith('/_next/static/'),'Unexpected stylesheet path');
+                  const asset=await fetch(target,{redirect:'manual',signal:AbortSignal.timeout(5000)});
+                  assert.equal(asset.status,200,'Compiled stylesheet unavailable');
+                  assert.match(asset.headers.get('content-type')||'',/text\/css/);
+                  css+=await asset.text();
+                }
+                assert.match(css,/min-height:\s*100dvh/,'Root Tailwind utility not compiled');
                 const scripts=html.match(/<script\b[^>]*>/gi)||[];
                 assert.ok(scripts.length>0,'No actual Next bootstrap scripts');
                 assert.ok(scripts.every(tag=>tag.includes('nonce="'+nonce+'"')),'Next emitted a script without the admitted nonce');
@@ -843,7 +867,7 @@ jobs:
                 data:{object:{object:'checkout.session',id:'cs_test_fixture123',payment_intent:'pi_fixture123',currency:'usd',mode:'payment',livemode:false,payment_status:'paid',amount_total:500,client_reference_id:reservation,metadata:{reservation_id:reservation}}}}));
               await denied(await send(completed,sign(completed)),503,1,4,'signed completion reaches wrong-account mock',3);
               await denied(await send(raw,sig),503,1,4,'replayed delivery cannot acknowledge wrong account',4);
-              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,originalSessionProxyPreserved:true,privateExpiryDelegated:true,nonCalendarAliasRedirect:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
+              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,originalSessionProxyPreserved:true,privateExpiryDelegated:true,nonCalendarAliasRedirect:true,actualRootLayoutAndCss:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
           main().catch(e=>{console.error(e.message);process.exitCode=1});
