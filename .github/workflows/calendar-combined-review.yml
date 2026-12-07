@@ -650,9 +650,16 @@ jobs:
           // Synthetic provider boundary only. A valid signed delivery must
           // reach this mock; a bad signature or signed foreign account must
           // not. No provider network request or successful settlement.
-          const fixtureProvider:typeof fetch=async(input,init)=>{
+          // Native entrypoint deliberately rejects injected input.request.
+          // Intercept only Stripe traffic at the process fetch boundary in
+          // this disposable OS-network-isolated fixture; retain that guard.
+          const frameworkFetch=globalThis.fetch;
+          globalThis.fetch=async(input,init)=>{
+            const url=typeof input==='string'?input:input instanceof URL?input.href:input.url;
+            if(new URL(url,'http://127.0.0.1').hostname!=='api.stripe.com')
+              return frameworkFetch(input,init);
             providerCalls++;
-            if(input!=='https://api.stripe.com/v1/account'||init?.method!=='GET')
+            if(url!=='https://api.stripe.com/v1/account'||init?.method!=='GET')
               throw Error('Unexpected fixture provider request');
             return Response.json({object:'account',id:'acct_wrongfixture'});
           };
@@ -665,10 +672,7 @@ jobs:
             async connect():Promise<never>{connects++;throw Error('Offline fixture forbids database connections');}
           }
           const load=createReviewNativeInputsLoader(pin,async()=>{loads++;return identity;},name=>secrets[name]);
-          const native=createReviewNativeCalendarFunction(NoConnectPool,pin,async()=>{
-            const inputs=await load();
-            return {...inputs,provider:{...inputs.provider,request:fixtureProvider}};
-          });
+          const native=createReviewNativeCalendarFunction(NoConnectPool,pin,load);
           async function dispatch(request:Request){
             const url=new URL(request.url);
             // Only the disposable loopback fixture translates its origin and
@@ -744,9 +748,9 @@ jobs:
               async function denied(response,status,loads,pools,label,providerCalls=0){
                 assert.equal(response.status,status,label+' status');
                 assert.match(response.headers.get('cache-control')||'',/no-store/);
-                assert.equal(response.headers.get('x-fixture-loads'),String(loads));
-                assert.equal(response.headers.get('x-fixture-pools'),String(pools));
-                assert.equal(response.headers.get('x-fixture-connects'),'0');
+                assert.equal(response.headers.get('x-fixture-loads'),String(loads),label+' identity loads');
+                assert.equal(response.headers.get('x-fixture-pools'),String(pools),label+' pools');
+                assert.equal(response.headers.get('x-fixture-connects'),'0',label+' DB connects');
                 assert.equal(response.headers.get('x-fixture-provider-calls'),String(providerCalls),label+' provider calls');
                 assert.equal(await response.text(),'');
               }
