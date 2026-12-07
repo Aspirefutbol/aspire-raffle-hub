@@ -472,10 +472,13 @@ jobs:
           console.log(JSON.stringify({scope:'full graph severe advisory fix targets and declaring parents; no approval',targets}));
           // The disposable Next fixture uses the native browser, Node probe,
           // TypeScript and Tailwind/PostCSS, not ESLint, Vitest, Vite, Supabase
-          // CLI, Playwright, wait-on or the standalone QR image test tools.
-          // Preserve all runtime roots. Pin required dev roots to baseline
-          // resolved versions; this trial does not modify the repository graph.
-          const keep=['@tailwindcss/postcss','@types/node','@types/papaparse','@types/pngjs','@types/qrcode','@types/react','@types/react-dom','tailwindcss','typescript'];
+          // CLI, wait-on or the standalone QR image test tools.
+          // Keep the exact baseline Playwright root as a metadata anchor:
+          // removing it changed Next's optional peer classification for
+          // four unchanged package coordinates in run 47888029521.
+          // Do not waive any comparison or audit gate, install the subset,
+          // or modify the repository dependency graph in this trial.
+          const keep=['@playwright/test','@tailwindcss/postcss','@types/node','@types/papaparse','@types/pngjs','@types/qrcode','@types/react','@types/react-dom','tailwindcss','typescript'];
           const dev={};
           for(const name of keep){
             const e=graph['node_modules/'+name];
