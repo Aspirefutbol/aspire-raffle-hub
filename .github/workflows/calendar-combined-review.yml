@@ -781,19 +781,29 @@ jobs:
               }
               // Non-allowlisted paths must retain the real session proxy, not
               // reach the calendar API or gain a public exemption.
+              // Next can serialize same-origin middleware redirects as relative
+              // Location values. Resolve against the exact request, not an
+              // arbitrary base. Missing, cross-origin or wrong-target redirects
+              // still fail, and the original path/query must survive.
+              function checkLogin(response,requestUrl,label){
+                assert.equal(response.status,307,label+' must use original anonymous redirect');
+                const location=response.headers.get('location');
+                assert.ok(location,label+' missing Location');
+                const requested=new URL(requestUrl);
+                const target=new URL(location,requested);
+                assert.equal(target.origin,requested.origin,label+' redirect origin');
+                assert.equal(target.pathname,'/login',label+' redirect path');
+                assert.equal(target.searchParams.get('next'),requested.pathname+requested.search,label+' return path');
+                assert.equal(response.headers.get('x-fixture-loads'),null,label+' reached native admission');
+              }
               const privatePath=async(path)=>{
-                const response=await call(path);
-                assert.equal(response.status,307,path+' must use original anonymous redirect');
-                assert.equal(new URL(response.headers.get('location')).pathname,'/login');
-                assert.equal(response.headers.get('x-fixture-loads'),null);
+                checkLogin(await call(path),api+path,path);
               };
               await privatePath('expiry');
               await privatePath('reserve-extra');
-              const other=await fetch('http://127.0.0.1:31337/calendar/private?test=1',{redirect:'manual',signal:AbortSignal.timeout(5000)});
-              assert.equal(other.status,307);
-              const target=new URL(other.headers.get('location'));
-              assert.equal(target.pathname,'/login');
-              assert.equal(target.searchParams.get('next'),'/calendar/private?test=1');
+              const otherUrl='http://127.0.0.1:31337/calendar/private?test=1';
+              const other=await fetch(otherUrl,{redirect:'manual',signal:AbortSignal.timeout(5000)});
+              checkLogin(other,otherUrl,'unrelated protected path');
               const alias=await fetch('http://127.0.0.1:31337/calendar/private?test=1',{
                 headers:{'x-forwarded-host':'abc--calendar-fixture.netlify.app'},redirect:'manual',signal:AbortSignal.timeout(5000)});
               assert.equal(alias.status,307);
