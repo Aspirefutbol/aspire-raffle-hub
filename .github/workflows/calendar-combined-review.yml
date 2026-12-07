@@ -724,6 +724,96 @@ jobs:
           const assert=require('node:assert/strict'),cp=require('node:child_process'),path=require('node:path');
           const {createHmac}=require('node:crypto');
           const cli=path.join(process.cwd(),'node_modules/next/dist/bin/next');
+          async function browserProbe(url){
+            const fs=require('node:fs');
+            const chrome=['/usr/bin/google-chrome','/usr/bin/google-chrome-stable','/usr/bin/chromium'].find(p=>fs.existsSync(p));
+            assert.ok(chrome,'No preinstalled Chromium-family browser');
+            // Disposable unprivileged OS-network-isolated fixture only.
+            // No browser install, real credentials or external networking.
+            const browser=cp.spawn(chrome,['--headless=new','--no-sandbox','--disable-dev-shm-usage',
+              '--disable-background-networking','--no-first-run','--no-default-browser-check',
+              '--remote-debugging-address=127.0.0.1','--remote-debugging-port=31338',
+              '--user-data-dir='+path.join(process.cwd(),'browser-profile'),'about:blank'],{stdio:'ignore'});
+            let socket;
+            try{
+              let target;
+              for(let i=0;i<80;i++){
+                try{
+                  const list=await (await fetch('http://127.0.0.1:31338/json/list',{signal:AbortSignal.timeout(1000)})).json();
+                  target=list.find(x=>x.type==='page'&&x.webSocketDebuggerUrl);
+                  if(target)break;
+                }catch{}
+                await new Promise(r=>setTimeout(r,250));
+              }
+              assert.ok(target,'Browser debugging target unavailable');
+              socket=new WebSocket(target.webSocketDebuggerUrl);
+              await new Promise((resolve,reject)=>{
+                const timer=setTimeout(()=>reject(Error('Browser socket timeout')),5000);
+                socket.addEventListener('open',()=>{clearTimeout(timer);resolve();},{once:true});
+                socket.addEventListener('error',()=>{clearTimeout(timer);reject(Error('Browser socket error'));},{once:true});
+              });
+              let seq=0,apiRequests=0;
+              const pending=new Map();
+              socket.addEventListener('message',event=>{
+                const message=JSON.parse(event.data);
+                if(message.method==='Network.requestWillBeSent'&&new URL(message.params.request.url).pathname.startsWith('/api/calendar/test/'))apiRequests++;
+                if(message.id&&pending.has(message.id)){
+                  const {resolve,reject,timer}=pending.get(message.id);
+                  pending.delete(message.id);clearTimeout(timer);
+                  if(message.error)reject(Error('Browser command rejected'));
+                  else resolve(message.result);
+                }
+              });
+              function send(method,params={}){
+                const id=++seq;
+                return new Promise((resolve,reject)=>{
+                  const timer=setTimeout(()=>{pending.delete(id);reject(Error('Browser command timed out: '+method));},10000);
+                  pending.set(id,{resolve,reject,timer});
+                  socket.send(JSON.stringify({id,method,params}));
+                });
+              }
+              async function evaluate(expression){
+                const reply=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
+                assert.ok(!reply.exceptionDetails,'Browser evaluation failed');
+                return reply.result.value;
+              }
+              async function until(expression,label){
+                for(let i=0;i<80;i++){
+                  if(await evaluate(expression))return;
+                  await new Promise(r=>setTimeout(r,250));
+                }
+                throw Error(label);
+              }
+              await send('Page.enable');
+              await send('Network.enable');
+              // Actual loopback HTTP is NOT the pinned HTTPS origin. Prove
+              // hydrated rejection without consuming a fictional fragment.
+              const fragment='#aspl1_'+'A'.repeat(43);
+              for(const [width,height] of [[390,844],[1024,768]]){
+                await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
+                await send('Page.navigate',{url:url+fragment});
+                await until("document.querySelector('main[lang=en] [role=alert]')?.textContent.includes('Unable to verify')===true",'Hydrated wrong-origin denial absent');
+                const state=await evaluate("({title:document.querySelector('h1')?.textContent,storage:sessionStorage.length,local:localStorage.length,fragment:location.hash.length,overflow:document.documentElement.scrollWidth>innerWidth,controls:[...document.querySelectorAll('main button')].map(b=>({text:b.textContent,disabled:b.disabled,height:b.getBoundingClientRect().height}))})");
+                assert.equal(state.title,'Sponsor a Day');assert.equal(state.storage,0);assert.equal(state.local,0);
+                assert.equal(state.fragment,fragment.length,'Rejected origin consumed fragment');
+                assert.equal(state.overflow,false,'Wrong-origin view overflows viewport');
+                assert.equal(state.controls.length,2,'Unexpected payment or sharing controls');
+                assert.ok(state.controls.every(b=>b.height>=44),'Touch target below 44px');
+                assert.equal(state.controls.find(b=>b.text==='Check payment status')?.disabled,true);
+                await evaluate("[...document.querySelectorAll('main button')].find(b=>b.textContent==='Español').click()");
+                await until("document.querySelector('main[lang=es] h1')?.textContent==='Patrocina un Día'&&document.querySelector('main[lang=es] [role=alert]')?.textContent.includes('No se pudo verificar')===true",'Spanish hydrated denial absent');
+                assert.equal(await evaluate("document.documentElement.scrollWidth>innerWidth"),false,'Spanish view overflows viewport');
+                assert.equal(await evaluate("[...document.querySelectorAll('main button')].find(b=>b.textContent==='Consultar estado de pago')?.disabled"),true);
+                await evaluate("[...document.querySelectorAll('main button')].find(b=>b.textContent==='English').click()");
+                await until("document.querySelector('main[lang=en] h1')?.textContent==='Sponsor a Day'",'English switch failed');
+              }
+              assert.equal(apiRequests,0,'Wrong origin initiated a calendar API request');
+              console.log(JSON.stringify({scope:'actual headless browser; wrong-origin negative fixture only',viewports:['390x844','1024x768'],hydratedLanguageToggle:true,wrongOriginDenied:true,fragmentUnconsumed:true,storageEmpty:true,apiRequests:0,fullDonorJourney:false}));
+            }finally{
+              if(socket)socket.close();
+              browser.kill('SIGTERM');
+            }
+          }
           async function main(){
             assert.equal(require('next/package.json').version,'16.5.0');
             // Fictional public configuration only; no external network is available.
@@ -867,6 +957,7 @@ jobs:
                 data:{object:{object:'checkout.session',id:'cs_test_fixture123',payment_intent:'pi_fixture123',currency:'usd',mode:'payment',livemode:false,payment_status:'paid',amount_total:500,client_reference_id:reservation,metadata:{reservation_id:reservation}}}}));
               await denied(await send(completed,sign(completed)),503,1,4,'signed completion reaches wrong-account mock',3);
               await denied(await send(raw,sig),503,1,4,'replayed delivery cannot acknowledge wrong account',4);
+              await browserProbe(url);
               console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,originalSessionProxyPreserved:true,privateExpiryDelegated:true,nonCalendarAliasRedirect:true,actualRootLayoutAndCss:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
