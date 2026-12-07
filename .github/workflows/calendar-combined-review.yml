@@ -809,6 +809,151 @@ jobs:
               }
               assert.equal(apiRequests,0,'Wrong origin initiated a calendar API request');
               console.log(JSON.stringify({scope:'actual headless browser; wrong-origin negative fixture only',viewports:['390x844','1024x768'],hydratedLanguageToggle:true,wrongOriginDenied:true,fragmentUnconsumed:true,storageEmpty:true,apiRequests:0,fullDonorJourney:false}));
+              // Positive UI-only fixture: CDP intercepts the fictional HTTPS origin.
+              // Exact Next HTML and chunks come from the already running local
+              // fixture. Calendar JSON is explicit synthetic data, never native
+              // admission, SQL, a real TLS endpoint, or a provider transaction.
+              const approved='https://synthetic.example';
+              let scenario,interceptionError=null,interceptedApi=0,externalBlocked=0;
+              function publicInventory(){
+                const paid=scenario.state==='PAID';
+                return {mode:'supporter_choice',fixedMultiplier:null,
+                  days:Array.from({length:31},(_,i)=>({day:i+1,
+                    state:scenario.reserves&&[1,31].includes(i+1)?scenario.state:'AVAILABLE',
+                    paidMultiplier:paid&&[1,31].includes(i+1)?5:null})),
+                  sponsoredDayCount:paid?2:0,grossPaidBaseCents:paid?3200:0,
+                  grossPaidAdditionalImpactCents:paid?12800:0,grossPaidTotalCents:paid?16000:0,
+                  accounting:'gross-history-not-net'};
+              }
+              async function paused(p){
+                const target=new URL(p.request.url);
+                if(target.origin!==approved){
+                  externalBlocked++;
+                  await send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'});
+                  return;
+                }
+                assert.ok(!target.hash,'Capability fragment leaked in HTTP request');
+                const route=target.pathname;
+                let body,status,headers;
+                if(route.startsWith('/api/calendar/test/')){
+                  interceptedApi++;
+                  assert.ok(scenario,'API called without a fixture scenario');
+                  assert.equal(p.request.method,'POST');assert.equal(target.search,'');
+                  const data=JSON.parse(p.request.postData||'null');
+                  assert.equal(data.link,scenario.link,'Cross-player fixture request');
+                  assert.match(data.attempt,/^aspa1_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/);
+                  if(scenario.attempt===null)scenario.attempt=data.attempt;
+                  assert.equal(data.attempt,scenario.attempt,'Attempt rotated');
+                  const action=route.split('/').at(-1);
+                  scenario.calls.push(action);
+                  if(action==='inventory'){
+                    assert.deepEqual(Object.keys(data).sort(),['attempt','link']);
+                    body=publicInventory();
+                  }else if(action==='reserve'){
+                    assert.equal(scenario.reserves,0,'Duplicate reserve');
+                    assert.deepEqual(Object.keys(data).sort(),['attempt','link','selection']);
+                    assert.deepEqual(data.selection,{days:[1,31],multiplier:5,
+                      supporterName:'Synthetic TEST donor',supporterEmail:'synthetic@example.invalid'});
+                    scenario.reserves++;
+                    body={status:'HELD',days:[1,31],multiplier:5,totalCents:16000,
+                      expiresAt:'2030-01-01T00:00:00Z',replayed:false};
+                  }else if(action==='status'){
+                    assert.deepEqual(Object.keys(data).sort(),['attempt','link']);
+                    assert.equal(scenario.reserves,1);
+                    body={status:scenario.state,days:[1,31],multiplier:5,totalCents:16000};
+                  }else throw Error('Unexpected fixture API action');
+                  body=Buffer.from(JSON.stringify(body));
+                  status=200;
+                  headers=[{name:'content-type',value:'application/json; charset=utf-8'},
+                    {name:'cache-control',value:'no-store'},{name:'referrer-policy',value:'no-referrer'}];
+                }else{
+                  assert.ok(route==='/calendar/aspire-south'||route.startsWith('/_next/static/'),
+                    'Unexpected fixture asset path');
+                  assert.equal(p.request.method,'GET');
+                  const response=await fetch(new URL(route+target.search,url),{redirect:'manual',signal:AbortSignal.timeout(5000)});
+                  assert.equal(response.status,200,'Fixture asset unavailable');
+                  status=response.status;
+                  body=Buffer.from(await response.arrayBuffer());
+                  headers=[...response.headers].filter(([name])=>!['content-encoding','content-length','transfer-encoding','connection','keep-alive'].includes(name)).map(([name,value])=>({name,value}));
+                }
+                await send('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:status,responseHeaders:headers,body:body.toString('base64')});
+              }
+              socket.addEventListener('message',event=>{
+                const message=JSON.parse(event.data);
+                if(message.method==='Fetch.requestPaused')void paused(message.params).catch(async error=>{
+                  interceptionError=error;
+                  try{await send('Fetch.failRequest',{requestId:message.params.requestId,errorReason:'Failed'});}catch{}
+                });
+              });
+              await send('Fetch.enable',{patterns:[{urlPattern:'http://*'},{urlPattern:'https://*'}]});
+              await send('Page.addScriptToEvaluateOnNewDocument',{source:
+                "Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>{window.__fixtureCopied=value;}}});"+
+                "Object.defineProperty(navigator,'share',{configurable:true,value:async value=>{window.__fixtureShared=value;}});"});
+              async function clickText(label){
+                assert.equal(await evaluate("(()=>{const b=[...document.querySelectorAll('main button')].find(x=>x.textContent=== "+JSON.stringify(label)+");if(!b||b.disabled)return false;b.click();return true})()"),true,'Missing enabled control: '+label);
+              }
+              async function checkReady(expression,label){
+                await until(expression,label);
+                if(interceptionError)throw interceptionError;
+              }
+              for(const [index,[width,height]] of [[390,844],[1024,768],[390,844],[1024,768]].entries()){
+                await send('Page.navigate',{url:'about:blank'});
+                await checkReady("location.href==='about:blank'",'Fixture navigation did not reset');
+                // No real link issued. Four distinct fictional capabilities.
+                scenario={link:'aspl1_'+String.fromCharCode(65+index).repeat(42)+'A',
+                  attempt:null,reserves:0,state:'HELD',calls:[]};
+                await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
+                await send('Page.navigate',{url:approved+'/calendar/aspire-south#'+scenario.link});
+                await checkReady("document.querySelectorAll('main button[aria-label]').length===31",'Synthetic inventory not rendered');
+                const ready=await evaluate("({secure:isSecureContext,hash:location.hash,local:localStorage.length,storage:sessionStorage.length,overflow:document.documentElement.scrollWidth>innerWidth,days:[...document.querySelectorAll('main button[aria-label]')].map(b=>({n:Number(b.querySelector('span')?.textContent),disabled:b.disabled,height:b.getBoundingClientRect().height}))})");
+                assert.equal(ready.secure,true);assert.equal(ready.hash,'');assert.equal(ready.local,0);assert.equal(ready.storage,1);
+                assert.equal(ready.overflow,false);assert.deepEqual(ready.days.map(d=>d.n),Array.from({length:31},(_,i)=>i+1));
+                assert.ok(ready.days.every(d=>!d.disabled&&d.height>=44));
+                await evaluate("document.querySelector('main button[aria-label^=\"1 Available\"]').click();document.querySelector('main button[aria-label^=\"31 Available\"]').click()");
+                for(let m=1;m<=5;m++){
+                  await clickText(m+'×');
+                  const amount=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(32*m);
+                  await checkReady("document.querySelector('main')?.textContent.includes("+JSON.stringify('Sponsorship total: '+amount)+")",'Incorrect displayed multiplier');
+                }
+                await clickText('Copy link');
+                await checkReady("document.querySelector('main')?.textContent.includes('Link copied.')",'Clipboard mock not acknowledged');
+                const sharedUrl=approved+'/calendar/aspire-south#'+scenario.link;
+                assert.equal(await evaluate('window.__fixtureCopied'),sharedUrl);
+                await clickText('Share');
+                await checkReady("document.querySelector('main')?.textContent.includes('Device sharing completed.')",'Share mock not acknowledged');
+                assert.equal((await evaluate('window.__fixtureShared')).url,sharedUrl);
+                await clickText('Show QR');
+                await checkReady("document.querySelector('main canvas')?.width===280&&!document.querySelector('main canvas')?.parentElement.hidden",'Local QR canvas not rendered');
+                assert.equal(await evaluate("(()=>{const c=document.querySelector('main canvas'),d=c.getContext('2d').getImageData(0,0,c.width,c.height).data;let dark=0,light=0;for(let i=0;i<d.length;i+=4){if(d[i]<32&&d[i+3]===255)dark++;if(d[i]>223&&d[i+3]===255)light++;}return dark>0&&light>0})()"),true,'QR canvas blank');
+                await clickText('Hide QR');
+                await clickText('Español');
+                await checkReady("document.querySelector('main[lang=es] h1')?.textContent==='Patrocina un Día'",'Spanish positive UI absent');
+                assert.equal(await evaluate("document.documentElement.scrollWidth>innerWidth"),false);
+                await clickText('English');
+                await checkReady("document.querySelector('main[lang=en] h1')?.textContent==='Sponsor a Day'",'English positive UI absent');
+                await clickText('Reserve selected days');
+                await checkReady("document.querySelector('main')?.textContent.includes('Days held')&&[...document.querySelectorAll('main button')].some(b=>b.textContent==='Continue to Stripe TEST'&&!b.disabled)",'HELD mock not rendered');
+                assert.equal(scenario.reserves,1);
+                assert.equal(await evaluate("document.querySelector('main progress').value"),0);
+                assert.equal(await evaluate("document.querySelectorAll('main button[aria-label]:disabled').length"),31);
+                // Return hint cannot create PAID. Same tab keeps the attempt.
+                await send('Page.navigate',{url:approved+'/calendar/aspire-south?checkout=cancelled'});
+                await checkReady("document.querySelector('main')?.textContent.includes('Days held')&&location.search===''",'Same-tab return did not reconcile');
+                assert.equal(await evaluate("document.querySelector('main progress').value"),0);
+                assert.equal(scenario.reserves,1);
+                scenario.state='PAID';
+                await clickText('Check payment status');
+                await checkReady("document.querySelector('main')?.textContent.includes('Payment confirmed')&&document.querySelector('main progress')?.value===2",'Mock committed PAID did not update UI');
+                assert.equal(scenario.reserves,1);
+                assert.equal(await evaluate("[...document.querySelectorAll('main button')].some(b=>b.textContent==='Continue to Stripe TEST'||b.textContent==='Reserve selected days')"),false);
+                assert.ok(scenario.calls.includes('status'));
+                // Explicitly clear this fictional tab before the next fictional player.
+                await evaluate('sessionStorage.clear()');
+              }
+              if(interceptionError)throw interceptionError;
+              assert.equal(externalBlocked,0,'Unexpected browser network destination');
+              console.log(JSON.stringify({scope:'actual headless browser; intercepted fictional HTTPS and mocked donor JSON only',fourFictionalLinks:true,all31Days:true,multipliers1to5:true,heldAndPaidUi:true,returnHintNotPaid:true,stableAttempt:true,localQrRendered:true,clipboardAndShareMocked:true,viewports:['390x844','1024x768'],interceptedApi,externalBlocked,actualDatabase:false,actualStripe:false,actualHostedTls:false}));
+
             }finally{
               if(socket)socket.close();
               browser.kill('SIGTERM');
