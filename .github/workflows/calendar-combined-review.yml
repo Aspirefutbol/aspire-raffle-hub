@@ -432,73 +432,104 @@ jobs:
           if(Number(process.argv[2])!==0||v.high||v.critical)
             throw Error('Integrated full dependency high/critical gate not passed');
           NODE
-      - name: Resolve isolated dev-tool security remediation proposal without installation
+      - name: Resolve exact minimal build-tool graph and identify full-graph remediation targets (no install)
         if: ${{ failure() && steps.full_graph_audit.conclusion == 'failure' }}
         shell: bash
         run: |
           set -euo pipefail
           baseline="$REVIEW_SCRATCH/full-build-graph-audit"
-          trial="$REVIEW_SCRATCH/dev-remediation"
+          trial="$REVIEW_SCRATCH/minimal-build-proposal"
           mkdir "$trial"
           node - "$baseline" "$trial" <<'NODE'
           const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-          const [baseline,trial]=process.argv.slice(2);
-          const raw=fs.readFileSync(path.join(baseline,'package-lock.json'));
+          const [base,trial]=process.argv.slice(2);
+          const raw=fs.readFileSync(path.join(base,'package-lock.json'));
           if(crypto.createHash('sha256').update(raw).digest('hex')!=='8d3732e9b2c3d12735ea1d14459c3b67b420cefca363ce7091cced6197362ffc'||
-             fs.existsSync(path.join(baseline,'node_modules')))throw Error('Unexpected remediation baseline');
-          const audit=JSON.parse(fs.readFileSync(path.join(baseline,'report.json')));
-          const v=audit.metadata?.vulnerabilities;
-          if(audit.error||audit.auditReportVersion!==2||!Number.isSafeInteger(v?.high)||!Number.isSafeInteger(v?.critical)||
-             v.high<0||v.critical<0||v.high+v.critical<1)throw Error('No verified severe finding to remediate');
-          const graph=JSON.parse(raw).packages;
-          const severe=Object.entries(audit.vulnerabilities||{}).filter(([,e])=>['high','critical'].includes(e.severity));
-          if(severe.length!==v.high+v.critical||severe.some(([,e])=>!Array.isArray(e.nodes)||!e.nodes.length||
-             e.nodes.some(p=>graph[p]?.dev!==true)))throw Error('Severe finding outside isolated dev scope');
-          for(const n of ['package.json','package-lock.json','user.npmrc','global.npmrc'])
-            fs.copyFileSync(path.join(baseline,n),path.join(trial,n),fs.constants.COPYFILE_EXCL);
+             fs.existsSync(path.join(base,'node_modules')))throw Error('Unexpected build proposal baseline');
+          const lock=JSON.parse(raw),graph=lock.packages,pkg=JSON.parse(fs.readFileSync(path.join(base,'package.json')));
+          const report=JSON.parse(fs.readFileSync(path.join(base,'report.json')));
+          const v=report.metadata?.vulnerabilities;
+          const severe=Object.entries(report.vulnerabilities||{}).filter(([,e])=>['high','critical'].includes(e.severity));
+          const nameOk=n=>/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(n);
+          const pathOk=p=>/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(p);
+          const versionOk=x=>typeof x==='string'&&/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(x);
+          if(report.error||report.auditReportVersion!==2||!Number.isSafeInteger(v?.high)||!Number.isSafeInteger(v?.critical)||
+             v.high<0||v.critical<0||!severe.length||severe.length!==v.high+v.critical)
+            throw Error('No verified severe baseline');
+          const targets=[];
+          for(const [name,e] of severe){
+            if(!nameOk(name)||e.name!==name||!Array.isArray(e.nodes)||!e.nodes.length||
+               e.nodes.some(p=>!pathOk(p)||graph[p]?.dev!==true||!versionOk(graph[p].version)||
+                 !(p==='node_modules/'+name||p.endsWith('/node_modules/'+name))))throw Error('Unexpected severe finding');
+            const fix=e.fixAvailable;
+            const target=fix&&typeof fix==='object'&&nameOk(fix.name)&&versionOk(fix.version)&&typeof fix.isSemVerMajor==='boolean'
+              ?{name:fix.name,version:fix.version,major:fix.isSemVerMajor,directDev:Object.hasOwn(pkg.devDependencies,fix.name)}:null;
+            const parents=Object.entries(graph).filter(([p,x])=>p&&pathOk(p)&&
+              [x.dependencies,x.optionalDependencies,x.peerDependencies].some(d=>Object.hasOwn(d||{},name)))
+              .map(([p,x])=>({path:p,version:versionOk(x.version)?x.version:null,devOnly:x.dev===true}));
+            targets.push({name,severity:e.severity,affected:e.nodes.map(p=>({path:p,version:graph[p].version})),fix:target,parents});
+          }
+          console.log(JSON.stringify({scope:'full graph severe advisory fix targets and declaring parents; no approval',targets}));
+          // The disposable Next fixture uses the native browser, Node probe,
+          // TypeScript and Tailwind/PostCSS, not ESLint, Vitest, Vite, Supabase
+          // CLI, Playwright, wait-on or the standalone QR image test tools.
+          // Preserve all runtime roots. Pin required dev roots to baseline
+          // resolved versions; this trial does not modify the repository graph.
+          const keep=['@tailwindcss/postcss','@types/node','@types/papaparse','@types/pngjs','@types/qrcode','@types/react','@types/react-dom','tailwindcss','typescript'];
+          const dev={};
+          for(const name of keep){
+            const e=graph['node_modules/'+name];
+            if(!Object.hasOwn(pkg.devDependencies,name)||!versionOk(e?.version))
+              throw Error('Required build root missing');
+            dev[name]=e.version;
+          }
+          const omitted=Object.keys(pkg.devDependencies).filter(n=>!keep.includes(n));
+          if(omitted.some(n=>!nameOk(n)))throw Error('Unexpected omitted root');
+          console.log(JSON.stringify({scope:'proposed disposable build root subset only; full repository audit stays blocked',retained:dev,omitted}));
+          pkg.devDependencies=dev;
+          fs.writeFileSync(path.join(trial,'package.json'),JSON.stringify(pkg),{flag:'wx'});
+          fs.writeFileSync(path.join(trial,'package-lock.json'),raw,{flag:'wx'});
+          for(const n of ['user.npmrc','global.npmrc'])fs.writeFileSync(path.join(trial,n),'',{flag:'wx'});
           NODE
           cd "$trial"
-          # Registry metadata only; no force, package extraction, lifecycle
-          # scripts, repository lock edits, credentials or runtime activation.
-          set +e
-          env -i PATH="$PATH" HOME="$trial" npm audit fix --package-lock-only --include=dev --ignore-scripts --no-fund --audit-level=high --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > fix.stdout 2> fix.stderr
-          fix_rc=$?
-          set -e
-          node - "$baseline" "$fix_rc" <<'NODE'
+          env -i PATH="$PATH" HOME="$trial" npm install --package-lock-only --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > resolve.stdout 2> resolve.stderr || { echo 'Minimal build graph resolution failed'; exit 1; }
+          node - "$baseline" <<'NODE'
           const fs=require('node:fs'),crypto=require('node:crypto');
-          const base=process.argv[2],oldRaw=fs.readFileSync(base+'/package-lock.json'),raw=fs.readFileSync('package-lock.json');
-          const old=JSON.parse(oldRaw),lock=JSON.parse(raw),pkg=JSON.parse(fs.readFileSync('package.json')),oldPkg=JSON.parse(fs.readFileSync(base+'/package.json'));
-          const same=(a,b)=>JSON.stringify(Object.entries(a||{}).sort())===JSON.stringify(Object.entries(b||{}).sort());
+          const base=process.argv[2],old=JSON.parse(fs.readFileSync(base+'/package-lock.json'));
+          const raw=fs.readFileSync('package-lock.json'),lock=JSON.parse(raw);
+          const pkg=JSON.parse(fs.readFileSync('package.json')),oldPkg=JSON.parse(fs.readFileSync(base+'/package.json'));
+          const canonical=x=>Array.isArray(x)?x.map(canonical):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])):x;
+          const same=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
           const {devDependencies:oldDev,...oldOther}=oldPkg,{devDependencies:newDev,...newOther}=pkg;
           if(!same(oldOther,newOther)||lock.lockfileVersion!==3||fs.existsSync('node_modules')||
              !same(lock.packages[''].dependencies,old.packages[''].dependencies)||
              !same(lock.packages[''].optionalDependencies,old.packages[''].optionalDependencies)||
-             !same(lock.packages[''].devDependencies,newDev))throw Error('Unexpected non-dev manifest change or extraction');
-          for(const [name,spec] of Object.entries(newDev||{}))
-            if(!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)||
-               typeof spec!=='string'||!/^[0-9~^*][0-9.xX~^*<>= |+-]*$/.test(spec))
-              throw Error('Unexpected dev selector');
-          const changes=[];
-          for(const k of new Set([...Object.keys(old.packages),...Object.keys(lock.packages)])){
-            if(!k)continue;
-            if(!/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(k))throw Error('Unexpected dependency path');
-            const a=old.packages[k],b=lock.packages[k];
-            if(b){
-              if(b.link||!/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(b.version||''))throw Error('Invalid package');
-              if(!b.resolved&&b.inBundle&&b.dev&&b.optional){}else{
-                const u=new URL(b.resolved);
-                if(u.origin!=='https://registry.npmjs.org'||u.username||u.password||u.search||u.hash||
-                   !/^sha(?:512|1)-[A-Za-z0-9+/]+={0,2}$/.test(b.integrity||''))throw Error('Unexpected package provenance');
-              }
+             !same(lock.packages[''].devDependencies,newDev))throw Error('Unexpected root drift');
+          for(const [name,version] of Object.entries(newDev))
+            if(lock.packages['node_modules/'+name]?.version!==version)throw Error('Build root drift');
+          let retained=0,removed=0;
+          for(const [p,e] of Object.entries(lock.packages)){
+            if(!p)continue;
+            if(!/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(p)||e.link||
+               !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/.test(e.version||''))throw Error('Unexpected dependency');
+            if(!e.resolved&&e.inBundle&&e.dev&&e.optional){}else{
+              const u=new URL(e.resolved);
+              if(u.origin!=='https://registry.npmjs.org'||u.username||u.password||u.search||u.hash||
+                 !/^sha(?:512|1)-[A-Za-z0-9+/]+={0,2}$/.test(e.integrity||''))throw Error('Unexpected dependency provenance');
             }
-            if(JSON.stringify(a)===JSON.stringify(b))continue;
-            if((a&&a.dev!==true)||(b&&b.dev!==true))throw Error('Remediation touched a production graph entry');
-            changes.push({path:k,from:a?.version??null,to:b?.version??null});
+            // This proposal only prunes the exact baseline. Reject added or
+            // changed coordinates even in the disposable dev graph.
+            const a=old.packages[p];
+            if(!a||a.version!==e.version||a.resolved!==e.resolved||a.integrity!==e.integrity||
+               ((a.dev!==true||e.dev!==true)&&!same(a,e)))throw Error('Unexpected package or runtime graph drift');
+            retained++;
           }
-          console.log(JSON.stringify({scope:'uninstalled dev-only remediation proposal; not approved or pinned',
-            fixExit:Number(process.argv[3]),lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),
-            rootDevChanges:Object.keys({...oldDev,...newDev}).filter(k=>oldDev?.[k]!==newDev?.[k]).map(k=>({name:k,from:oldDev?.[k]??null,to:newDev?.[k]??null})),
-            changedEntries:changes}));
+          for(const [p,e] of Object.entries(old.packages))if(p&&!Object.hasOwn(lock.packages,p)){
+            if(e.dev!==true)throw Error('Production package removed');
+            removed++;
+          }
+          console.log(JSON.stringify({scope:'uninstalled exact-coordinate build subset, not approved or consumed',
+            lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),retained,removed}));
           NODE
           set +e
           env -i PATH="$PATH" HOME="$trial" npm audit --package-lock-only --include=dev --audit-level=high --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > report.json 2> audit.stderr
@@ -511,22 +542,22 @@ jobs:
           const levels=['info','low','moderate','high','critical'];
           if(r.error||r.auditReportVersion!==2||!v||[...levels,'total'].some(k=>!Number.isSafeInteger(v[k])||v[k]<0)||
              v.total!==levels.reduce((s,k)=>s+v[k],0)||Object.keys(r.vulnerabilities||{}).length!==v.total||
-             fs.existsSync('node_modules'))throw Error('Invalid remediation audit');
+             fs.existsSync('node_modules'))throw Error('Invalid minimal graph audit');
           const counts=Object.fromEntries(levels.map(k=>[k,0])),findings=[];
           for(const [name,e] of Object.entries(r.vulnerabilities||{})){
             if(!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)||e.name!==name||
                !Object.hasOwn(counts,e.severity)||!Array.isArray(e.nodes)||!e.nodes.length||
                e.nodes.some(p=>!Object.hasOwn(graph,p)||!(p==='node_modules/'+name||p.endsWith('/node_modules/'+name))))
-              throw Error('Unexpected remediation inventory');
+              throw Error('Unexpected minimal audit inventory');
             counts[e.severity]++;
             findings.push({package:name,severity:e.severity,devOnly:e.nodes.every(p=>graph[p].dev===true)});
           }
-          if(levels.some(k=>counts[k]!==v[k]))throw Error('Remediation audit count mismatch');
-          console.log(JSON.stringify({scope:'independent repeat audit of uninstalled proposal',
+          if(levels.some(k=>counts[k]!==v[k]))throw Error('Minimal audit count mismatch');
+          console.log(JSON.stringify({scope:'proposed minimal build subset audit, not full repo clearance',
             lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),...Object.fromEntries([...levels,'total'].map(k=>[k,v[k]])),findings}));
-          if(Number(process.argv[2])!==0||v.high||v.critical)throw Error('Dev remediation proposal still blocked');
-          // Original full-graph failure remains fatal; proposal is never
-          // consumed by the driver/browser install or a deployed build.
+          if(Number(process.argv[2])!==0||v.high||v.critical)throw Error('Minimal build subset still blocked');
+          // The original full-graph gate remains fatal. Never use this trial
+          // for installation or hosted work until its exact lock is reviewed.
           NODE
       - name: Exercise exact proposed PostgreSQL Pool bridge without connections
         shell: bash
