@@ -573,6 +573,9 @@ jobs:
           assert.ok(!config.extends&&!config.references,'Unexpected external compiler configuration');
           fs.writeFileSync('tsconfig.json',raw,{flag:'wx'});
           NODE
+          # Use the exact application response-header configuration too; this
+          # checks framework/header precedence without modifying the repository config.
+          cp "$GITHUB_WORKSPACE/next.config.ts" next.config.ts
           mkdir -p app/calendar/aspire-south
           # Disposable test fixture for the existing route, not a second product.
           # The real layout, session proxy, Netlify and real origin are not copied.
@@ -643,7 +646,16 @@ jobs:
             ASPIRE_CALENDAR_TEST_RATE_KEY:Buffer.alloc(32,17).toString('base64url')
           };
           const {Pool}=require('pg');
-          let loads=0,pools=0,connects=0;
+          let loads=0,pools=0,connects=0,providerCalls=0;
+          // Synthetic provider boundary only. A valid signed delivery must
+          // reach this mock; a bad signature or signed foreign account must
+          // not. No provider network request or successful settlement.
+          const fixtureProvider:typeof fetch=async(input,init)=>{
+            providerCalls++;
+            if(input!=='https://api.stripe.com/v1/account'||init?.method!=='GET')
+              throw Error('Unexpected fixture provider request');
+            return Response.json({object:'account',id:'acct_wrongfixture'});
+          };
           type Options=ConstructorParameters<Parameters<typeof createReviewNativeCalendarFunction>[0]>[0];
           class NoConnectPool {
             private readonly native;
@@ -653,7 +665,10 @@ jobs:
             async connect():Promise<never>{connects++;throw Error('Offline fixture forbids database connections');}
           }
           const load=createReviewNativeInputsLoader(pin,async()=>{loads++;return identity;},name=>secrets[name]);
-          const native=createReviewNativeCalendarFunction(NoConnectPool,pin,load);
+          const native=createReviewNativeCalendarFunction(NoConnectPool,pin,async()=>{
+            const inputs=await load();
+            return {...inputs,provider:{...inputs.provider,request:fixtureProvider}};
+          });
           async function dispatch(request:Request){
             const url=new URL(request.url);
             // Only the disposable loopback fixture translates its origin and
@@ -668,6 +683,7 @@ jobs:
             headers.set('x-fixture-loads',String(loads));
             headers.set('x-fixture-pools',String(pools));
             headers.set('x-fixture-connects',String(connects));
+            headers.set('x-fixture-provider-calls',String(providerCalls));
             return new Response(response.body,{status:response.status,headers});
           }
           export const POST=dispatch;
@@ -675,6 +691,7 @@ jobs:
           TS
           cat > probe.cjs <<'NODE'
           const assert=require('node:assert/strict'),cp=require('node:child_process'),path=require('node:path');
+          const {createHmac}=require('node:crypto');
           const cli=path.join(process.cwd(),'node_modules/next/dist/bin/next');
           async function main(){
             assert.equal(require('next/package.json').version,'16.5.0');
@@ -697,6 +714,12 @@ jobs:
                 assert.match(csp,/'strict-dynamic'/);
                 assert.match(response.headers.get('cache-control')||'',/no-store/);
                 assert.equal(response.headers.get('referrer-policy'),'no-referrer');
+                assert.equal(response.headers.get('x-frame-options'),'DENY');
+                assert.equal(response.headers.get('x-content-type-options'),'nosniff');
+                assert.equal(response.headers.get('x-robots-tag'),'noindex, nofollow, noarchive');
+                assert.equal(response.headers.get('permissions-policy'),'camera=(), microphone=(), geolocation=()');
+                assert.equal(response.headers.get('set-cookie'),null);
+                assert.equal(response.headers.get('x-powered-by'),null);
                 const html=await response.text();
                 assert.match(html,/Sponsor a Day/);
                 assert.match(html,/synthetic players only/);
@@ -717,13 +740,14 @@ jobs:
               assert.match(rejected.headers.get('cache-control')||'',/no-store/);
               assert.equal(await rejected.text(),'TEST calendar unavailable.');
               const api='http://127.0.0.1:31337/api/calendar/test/';
-              const call=(path,method='POST',headers={})=>fetch(api+path,{method,headers:{'content-type':'application/json',...headers},body:method==='POST'?' { } ':undefined,redirect:'manual',signal:AbortSignal.timeout(5000)});
-              async function denied(response,status,loads,pools,label){
+              const call=(path,method='POST',headers={},raw=' { } ')=>fetch(api+path,{method,headers:{'content-type':'application/json',...headers},body:method==='POST'?raw:undefined,redirect:'manual',signal:AbortSignal.timeout(5000)});
+              async function denied(response,status,loads,pools,label,providerCalls=0){
                 assert.equal(response.status,status,label+' status');
                 assert.match(response.headers.get('cache-control')||'',/no-store/);
                 assert.equal(response.headers.get('x-fixture-loads'),String(loads));
                 assert.equal(response.headers.get('x-fixture-pools'),String(pools));
                 assert.equal(response.headers.get('x-fixture-connects'),'0');
+                assert.equal(response.headers.get('x-fixture-provider-calls'),String(providerCalls),label+' provider calls');
                 assert.equal(await response.text(),'');
               }
               await denied(await call('expiry'),404,0,0,'private expiry before init');
@@ -739,7 +763,30 @@ jobs:
               for(const response of bad)await denied(response,503,1,4,'invalid signature with JSON media');
               await denied(await call('financial-webhook','POST',{'stripe-signature':'invalid','content-type':'text/plain'}),400,1,4,'invalid media');
               await denied(await call('expiry'),404,1,4,'private expiry after init');
-              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,invalidWebhookDenied:true,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
+              // Sign exact UTF-8 bytes, including whitespace and a non-ASCII
+              // field. The account-mismatch mock is reached only after HMAC
+              // and event validation. No payment or ledger write is simulated.
+              const now=Math.floor(Date.now()/1000);
+              const sign=(raw,time=now)=>'t='+time+',v1='+createHmac('sha256','whsec_synthetic').update(String(time)+'.').update(raw).digest('hex');
+              const event={object:'event',id:'evt_fixture123',livemode:false,created:now,type:'refund.created',
+                data:{object:{object:'refund',id:'re_fixture123',payment_intent:'pi_fixture123',charge:'ch_fixture123',currency:'usd',amount:500,status:'succeeded'}},description:'prueba á'};
+              const raw=Buffer.from(' \n'+JSON.stringify(event,null,2)+'\n','utf8');
+              const send=(body,signature)=>call('financial-webhook','POST',{'stripe-signature':signature},body);
+              const sig=sign(raw);
+              await denied(await send(Buffer.concat([raw,Buffer.from(' ')]),sig),503,1,4,'mutated signed raw bytes');
+              await denied(await send(raw,sign(raw,now-600)),503,1,4,'stale signed raw bytes');
+              const foreign=Buffer.from(JSON.stringify({...event,account:'acct_foreignfixture'}));
+              await denied(await send(foreign,sign(foreign)),503,1,4,'signed foreign account');
+              await denied(await send(raw,sig),503,1,4,'valid raw signature reaches wrong-account mock',1);
+              const disputed=Buffer.from(JSON.stringify({...event,type:'charge.dispute.created',
+                data:{object:{...event.data.object,object:'dispute',id:'du_fixture123',status:'needs_response'}}}));
+              await denied(await send(disputed,sign(disputed)),503,1,4,'signed dispute reaches wrong-account mock',2);
+              const reservation='11111111-1111-4111-8111-111111111111';
+              const completed=Buffer.from(JSON.stringify({...event,type:'checkout.session.completed',
+                data:{object:{object:'checkout.session',id:'cs_test_fixture123',payment_intent:'pi_fixture123',currency:'usd',mode:'payment',livemode:false,payment_status:'paid',amount_total:500,client_reference_id:reservation,metadata:{reservation_id:reservation}}}}));
+              await denied(await send(completed,sign(completed)),503,1,4,'signed completion reaches wrong-account mock',3);
+              await denied(await send(raw,sig),503,1,4,'replayed delivery cannot acknowledge wrong account',4);
+              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
           main().catch(e=>{console.error(e.message);process.exitCode=1});
