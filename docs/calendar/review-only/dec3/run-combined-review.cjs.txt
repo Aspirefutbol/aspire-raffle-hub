@@ -155,7 +155,7 @@ function loadEntries(manifestPath, expected = EXPECTED, expectedCount = 42) {
   "calendar-composition.test.cjs": [
     [
       "test('server-only input loader binds reviewed pin and allowlisted secret names; rejects drift before secret access',async()=>{",
-      "test('native platform admission binds actual request context to independent build stamp on cold and warm calls',async(t)=>{\n const {createReviewNativePlatformCalendarFunction}=require('./compiled/stripe-test-calendar-composition');\n const pin={mode:'isolated-test',...identity,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))}};\n const stamp={...identity,deployContext:'branch-deploy'};\n const context={...ctx,deploy:{id:identity.deployId,context:'branch-deploy',published:false}};\n const secrets={\n  ASPIRE_CALENDAR_TEST_DB_CA:endpoint.ca,\n  ASPIRE_CALENDAR_TEST_DONOR_PASSWORD:endpoint.donorPassword,\n  ASPIRE_CALENDAR_TEST_RATE_PASSWORD:endpoint.ratePassword,\n  ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD:endpoint.financialPassword,\n  ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD:endpoint.expiryPassword,\n  ASPIRE_CALENDAR_TEST_STRIPE_KEY:config.secretKey,\n  ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET:secret,\n  ASPIRE_CALENDAR_TEST_RATE_KEY:key.toString('base64url')\n };\n let reads=0,pools=0,ends=0,connects=0,providerCalls=0;\n t.mock.method(globalThis,'fetch',async()=>{providerCalls++;throw Error('unexpected provider request');});\n class Pg{constructor(){pools++;}on(){}async end(){ends++;}async connect(){connects++;throw Error('unexpected SQL');}}\n const reader=n=>{reads++;assert.ok(Object.hasOwn(secrets,n));return secrets[n];};\n for(const wrong of [{...stamp,siteId:'other'},{...stamp,deployId:'c'.repeat(24)},{...stamp,commitSha:'d'.repeat(40)},{...stamp,deployContext:'production'},{...stamp,deployContext:undefined}]){\n  assert.throws(()=>createReviewNativePlatformCalendarFunction(Pg,pin,wrong,reader));\n }\n const native=createReviewNativePlatformCalendarFunction(Pg,pin,stamp,reader);\n const wrongContexts=[undefined,ctx,{...context,site:{id:'other'}},{...context,deploy:{...context.deploy,id:'c'.repeat(24)}},\n  {...context,deploy:{...context.deploy,context:'production'}},{...context,deploy:{...context.deploy,context:'deploy-preview'}},\n  {...context,deploy:{...context.deploy,published:true}},{...context,deploy:{...context.deploy,published:undefined}}];\n const event=()=>req(proposedFinancialPath,{'stripe-signature':'invalid','x-netlify-deploy-id':identity.deployId});\n try{\n  for(const wrong of wrongContexts)assert.equal((await native.handle(event(),wrong)).status,503);\n  assert.equal(reads,0);assert.equal(pools,0);\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),context)).status,404);\n  assert.equal((await native.handle(req(proposedFinancialPath),context)).status,400);\n  assert.equal(reads,0);assert.equal(pools,0);\n  // Invalid signature may initialize the offline runtime but cannot acquire SQL\n  // or invoke Stripe. A valid context does not imply a valid payment.\n  assert.equal((await native.handle(event(),context)).status,503);\n  assert.equal(reads,8);assert.equal(pools,4);\n  for(const wrong of wrongContexts)assert.equal((await native.handle(event(),wrong)).status,503);\n  // Warm drift is explicitly denied on a path that would otherwise return 404.\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),wrongContexts[3])).status,503);\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),context)).status,404);\n  assert.equal(reads,8);assert.equal(pools,4);assert.equal(connects,0);assert.equal(providerCalls,0);\n }finally{await native.close();}\n assert.equal(ends,4);\n});\n\ntest('server-only input loader binds reviewed pin and allowlisted secret names; rejects drift before secret access',async()=>{"
+      "test('native platform admission binds actual request context to independent build stamp on cold and warm calls',async(t)=>{\n const {createReviewNativePlatformCalendarFunction}=require('./compiled/stripe-test-calendar-composition');\n const pin={mode:'isolated-test',...identity,siteOrigin:origin,databaseHost:endpoint.host,databaseName:endpoint.database,databaseCaSha256:caSha256,accountId:'acct_demo',markerPriceId:'price_demo',expiryPilot:{campaignId:'00000000-0000-4000-8000-000000000010',participantIds:[11,12,13,14].map(n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0'))}};\n const stamp=require('./native-build-stamp.cjs');\n assert.deepEqual(stamp,{...identity,deployContext:'branch-deploy'});assert.ok(Object.isFrozen(stamp));\n const context={...ctx,deploy:{id:identity.deployId,context:'branch-deploy',published:false}};\n const secrets={\n  ASPIRE_CALENDAR_TEST_DB_CA:endpoint.ca,\n  ASPIRE_CALENDAR_TEST_DONOR_PASSWORD:endpoint.donorPassword,\n  ASPIRE_CALENDAR_TEST_RATE_PASSWORD:endpoint.ratePassword,\n  ASPIRE_CALENDAR_TEST_FINANCIAL_PASSWORD:endpoint.financialPassword,\n  ASPIRE_CALENDAR_TEST_EXPIRY_PASSWORD:endpoint.expiryPassword,\n  ASPIRE_CALENDAR_TEST_STRIPE_KEY:config.secretKey,\n  ASPIRE_CALENDAR_TEST_WEBHOOK_SECRET:secret,\n  ASPIRE_CALENDAR_TEST_RATE_KEY:key.toString('base64url')\n };\n let reads=0,pools=0,ends=0,connects=0,providerCalls=0;\n t.mock.method(globalThis,'fetch',async()=>{providerCalls++;throw Error('unexpected provider request');});\n class Pg{constructor(){pools++;}on(){}async end(){ends++;}async connect(){connects++;throw Error('unexpected SQL');}}\n const reader=n=>{reads++;assert.ok(Object.hasOwn(secrets,n));return secrets[n];};\n for(const wrong of [{...stamp,siteId:'other'},{...stamp,deployId:'c'.repeat(24)},{...stamp,commitSha:'d'.repeat(40)},{...stamp,deployContext:'production'},{...stamp,deployContext:undefined}]){\n  assert.throws(()=>createReviewNativePlatformCalendarFunction(Pg,pin,wrong,reader));\n }\n const native=createReviewNativePlatformCalendarFunction(Pg,pin,stamp,reader);\n const wrongContexts=[undefined,ctx,{...context,site:{id:'other'}},{...context,deploy:{...context.deploy,id:'c'.repeat(24)}},\n  {...context,deploy:{...context.deploy,context:'production'}},{...context,deploy:{...context.deploy,context:'deploy-preview'}},\n  {...context,deploy:{...context.deploy,published:true}},{...context,deploy:{...context.deploy,published:undefined}}];\n const event=()=>req(proposedFinancialPath,{'stripe-signature':'invalid','x-netlify-deploy-id':identity.deployId});\n try{\n  for(const wrong of wrongContexts)assert.equal((await native.handle(event(),wrong)).status,503);\n  assert.equal(reads,0);assert.equal(pools,0);\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),context)).status,404);\n  assert.equal((await native.handle(req(proposedFinancialPath),context)).status,400);\n  assert.equal(reads,0);assert.equal(pools,0);\n  // Invalid signature may initialize the offline runtime but cannot acquire SQL\n  // or invoke Stripe. A valid context does not imply a valid payment.\n  assert.equal((await native.handle(event(),context)).status,503);\n  assert.equal(reads,8);assert.equal(pools,4);\n  for(const wrong of wrongContexts)assert.equal((await native.handle(event(),wrong)).status,503);\n  // Warm drift is explicitly denied on a path that would otherwise return 404.\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),wrongContexts[3])).status,503);\n  assert.equal((await native.handle(req('/api/calendar/test/expiry'),context)).status,404);\n  assert.equal(reads,8);assert.equal(pools,4);assert.equal(connects,0);assert.equal(providerCalls,0);\n }finally{await native.close();}\n assert.equal(ends,4);\n});\n\ntest('server-only input loader binds reviewed pin and allowlisted secret names; rejects drift before secret access',async()=>{"
     ]
   ],
       "candidate/lib/calendar/stripe-test-donor-boundary.ts": [
@@ -300,6 +300,43 @@ function scanReviewCredentials(entries) {
     patternSelfChecks:rules.length,matchedRuleFilePairs,counts}));
   if(matchedRuleFilePairs) throw Error('Credential pattern gate failed; inspect securely without logging values');
 }
+// Build-only emitter: the caller must execute in the independently reviewed
+// Netlify build command with git rev-parse HEAD from the checked-out tree.
+// No runtime environment, request data, approval pin or secret is serialized.
+// Synthetic execution proves format/validation only, not platform provenance.
+function renderNativeBuildStamp(meta, checkedOutCommit) {
+  const own = name => Object.hasOwn(meta,name) ? meta[name] : undefined;
+  const siteId=own('SITE_ID'),deployId=own('DEPLOY_ID'),commitSha=own('COMMIT_REF'),deployContext=own('CONTEXT');
+  const valid=(value,pattern)=>typeof value==='string'&&value.trim()===value&&pattern.test(value);
+  if(own('NETLIFY')!=='true'||own('NETLIFY_PREVIEW_SERVER')!==undefined||
+     !valid(siteId,/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)||
+     !valid(deployId,/^[0-9a-f]{24}$/)||!valid(commitSha,/^[0-9a-f]{40}$/)||
+     commitSha!==checkedOutCommit||(deployContext!=='branch-deploy'&&deployContext!=='deploy-preview'))
+    throw Error('Native calendar build identity unavailable');
+  return "'use strict';\nmodule.exports = Object.freeze("+JSON.stringify({siteId,deployId,commitSha,deployContext})+");\n";
+}
+function exerciseNativeBuildStamp(temp) {
+  const assert=require('node:assert/strict');
+  const meta={NETLIFY:'true',SITE_ID:'00000000-0000-4000-8000-000000000001',DEPLOY_ID:'a'.repeat(24),
+    COMMIT_REF:'b'.repeat(40),CONTEXT:'branch-deploy',UNRELATED:'synthetic-not-exported'};
+  const expected={siteId:meta.SITE_ID,deployId:meta.DEPLOY_ID,commitSha:meta.COMMIT_REF,deployContext:meta.CONTEXT};
+  const source=renderNativeBuildStamp(meta,meta.COMMIT_REF);
+  assert.equal(source,renderNativeBuildStamp({...meta,UNRELATED:'changed'},meta.COMMIT_REF));
+  assert.ok(!source.includes(meta.UNRELATED));
+  for(const patch of [{NETLIFY:undefined},{NETLIFY:'false'},{NETLIFY_PREVIEW_SERVER:'true'},{SITE_ID:'other'},
+    {DEPLOY_ID:'a'.repeat(24)+'\n'},{COMMIT_REF:'c'.repeat(40)},{CONTEXT:'production'},{CONTEXT:'dev'},
+    {CONTEXT:undefined},{SITE_ID:undefined}]){
+    assert.throws(()=>renderNativeBuildStamp({...meta,...patch},meta.COMMIT_REF),/build identity unavailable/);
+  }
+  assert.throws(()=>renderNativeBuildStamp(meta,'d'.repeat(40)),/build identity unavailable/);
+  assert.throws(()=>renderNativeBuildStamp(Object.create(meta),meta.COMMIT_REF),/build identity unavailable/);
+  const target=path.join(temp,'native-build-stamp.cjs');
+  fs.writeFileSync(target,source,{flag:'wx',mode:0o600});
+  const built=require(target);
+  assert.deepEqual(built,expected);assert.ok(Object.isFrozen(built));
+  assert.match(renderNativeBuildStamp({...meta,CONTEXT:'deploy-preview'},meta.COMMIT_REF),/deploy-preview/);
+  console.log(JSON.stringify({scope:'synthetic build metadata only',nativeBuildStampGenerated:true,checkedOutCommitMatch:true,unrelatedFieldsExcluded:true,actualNetlifyBuild:false}));
+}
 function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
   const entries = loadEntries(manifestPath,expected,expectedCount);
   if(expected===EXPECTED) scanReviewCredentials(entries);
@@ -329,6 +366,7 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     for (const [name, data] of entries) {
       const target = path.join(temp,name); fs.mkdirSync(path.dirname(target),{recursive:true,mode:0o700}); fs.writeFileSync(target,data,{flag:'wx',mode:0o600});
     }
+    if(expected===EXPECTED)exerciseNativeBuildStamp(temp);
     fs.writeFileSync(path.join(temp,'deny-network.cjs'),guard,{flag:'wx',mode:0o600});
     // Whitelist environment; no inherited Stripe/DB credentials, NODE_OPTIONS or proxy.
     const env = { PATH: path.dirname(process.execPath), HOME: temp, TMPDIR: temp, TZ: 'UTC', LANG:'C.UTF-8' };
@@ -349,13 +387,15 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
     return {status:result.error||result.status!==0?'TEST_FAILED':'AVAILABLE_MOCK_SUITES_PASSED',sources:sources.length,tests:tests.length,scopedJourneyIncluded:tests.includes('scoped-journey.test.cjs'),legacyUnscopedJourneyIncluded:tests.includes('journey.test.cjs'),pilotScopeSqlChecksumIncluded:expected===EXPECTED,ratePrivilegeSqlChecksumIncluded:expected===EXPECTED,donorPrivilegeSqlChecksumIncluded:expected===EXPECTED,financialExpiryPrivilegeSqlChecksumIncluded:expected===EXPECTED,reviewExportVerified,reviewEntryCount:entries.length,reactViewTypechecked,sqlExecuted:false};
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
-module.exports={run,exportReview};
+module.exports={run,exportReview,renderNativeBuildStamp};
 if(require.main===module){
-  if(process.argv.length===4 && process.argv[2]==='--extract-review') {
+  if(process.argv.length===4 && process.argv[2]==='--emit-native-build-stamp') {
+    process.stdout.write(renderNativeBuildStamp(process.env,process.argv[3]));
+  } else if(process.argv.length===4 && process.argv[2]==='--extract-review') {
     const {dir,index}=exportReview(process.argv[3]);
     console.log(JSON.stringify({directory:dir,reviewEntryCount:index.files.length,reviewOnly:true,sqlExecuted:false}));
   } else {
-    if(process.argv.length!==5) throw Error('Usage: node run-combined-review.cjs <exact manifest> <installed typescript/bin/tsc> <installed @types directory> OR --extract-review <exact manifest>');
+    if(process.argv.length!==5) throw Error('Usage: node run-combined-review.cjs <exact manifest> <installed typescript/bin/tsc> <installed @types directory> OR --extract-review <exact manifest> OR --emit-native-build-stamp <checked-out-commit>');
     const result=run(...process.argv.slice(2)); console.log(JSON.stringify(result));
     if(result.status!=='AVAILABLE_MOCK_SUITES_PASSED')process.exitCode=1;
   }
