@@ -866,9 +866,15 @@ jobs:
                   status=200;
                   headers=[{name:'content-type',value:'application/json; charset=utf-8'},
                     {name:'cache-control',value:'no-store'},{name:'referrer-policy',value:'no-referrer'}];
+                }else if(route==='/favicon.ico'&&target.search===''&&p.request.method==='GET'){
+                  // Chromium requests the default favicon automatically. The
+                  // disposable fixture has no favicon route. Return a local
+                  // empty response only for this exact non-business asset.
+                  body=Buffer.alloc(0);status=204;
+                  headers=[{name:'cache-control',value:'no-store'}];
                 }else{
                   assert.ok(route==='/calendar/aspire-south'||route.startsWith('/_next/static/'),
-                    'Unexpected fixture asset path');
+                    'Unexpected fixture asset path; resource type: '+String(p.resourceType).replace(/[^A-Za-z]/g,''));
                   assert.equal(p.request.method,'GET');
                   const response=await fetch(new URL(route+target.search,url),{redirect:'manual',signal:AbortSignal.timeout(5000)});
                   assert.equal(response.status,200,'Fixture asset unavailable');
