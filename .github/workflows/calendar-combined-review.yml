@@ -508,6 +508,8 @@ jobs:
           for(const [name,version] of Object.entries(newDev))
             if(lock.packages['node_modules/'+name]?.version!==version)throw Error('Build root drift');
           let retained=0,removed=0;
+          const drift=[];
+          const coordinate=x=>x?{version:x.version,devOnly:x.dev===true}:null;
           for(const [p,e] of Object.entries(lock.packages)){
             if(!p)continue;
             if(!/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(p)||e.link||
@@ -521,15 +523,27 @@ jobs:
             // changed coordinates even in the disposable dev graph.
             const a=old.packages[p];
             if(!a||a.version!==e.version||a.resolved!==e.resolved||a.integrity!==e.integrity||
-               ((a.dev!==true||e.dev!==true)&&!same(a,e)))throw Error('Unexpected package or runtime graph drift');
+               ((a.dev!==true||e.dev!==true)&&!same(a,e))){
+              const changedFields=[...new Set([...Object.keys(a||{}),...Object.keys(e)])]
+                .filter(k=>!same(a?.[k],e[k]))
+                .map(k=>/^[a-zA-Z][a-zA-Z0-9]*$/.test(k)?k:'other');
+              drift.push({path:p,before:coordinate(a),after:coordinate(e),changedFields});
+            }
             retained++;
           }
           for(const [p,e] of Object.entries(old.packages))if(p&&!Object.hasOwn(lock.packages,p)){
-            if(e.dev!==true)throw Error('Production package removed');
+            if(!/^node_modules\/(?:[a-z0-9@._-]+\/)*[a-z0-9._-]+$/.test(p))
+              throw Error('Unexpected removed package path');
+            if(e.dev!==true)drift.push({path:p,before:coordinate(e),after:null,changedFields:['removedProductionEntry']});
             removed++;
           }
-          console.log(JSON.stringify({scope:'uninstalled exact-coordinate build subset, not approved or consumed',
-            lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),retained,removed}));
+          const digest=crypto.createHash('sha256').update(raw).digest('hex');
+          // Preserve the strict graph comparison as a separate fatal gate.
+          // An npm advisory query of quarantined metadata does not install
+          // or execute the drifted packages and can inform exact-diff review.
+          fs.writeFileSync('comparison.json',JSON.stringify({digest,driftCount:drift.length}),{flag:'wx'});
+          console.log(JSON.stringify({scope:'uninstalled quarantined build subset, not approved or consumed',
+            lockSha256:digest,retained,removed,driftCount:drift.length,drift}));
           NODE
           set +e
           env -i PATH="$PATH" HOME="$trial" npm audit --package-lock-only --include=dev --audit-level=high --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$trial/user.npmrc" --globalconfig="$trial/global.npmrc" > report.json 2> audit.stderr
@@ -555,7 +569,12 @@ jobs:
           if(levels.some(k=>counts[k]!==v[k]))throw Error('Minimal audit count mismatch');
           console.log(JSON.stringify({scope:'proposed minimal build subset audit, not full repo clearance',
             lockSha256:crypto.createHash('sha256').update(raw).digest('hex'),...Object.fromEntries([...levels,'total'].map(k=>[k,v[k]])),findings}));
+          const comparison=JSON.parse(fs.readFileSync('comparison.json'));
+          if(comparison.digest!==crypto.createHash('sha256').update(raw).digest('hex')||
+             !Number.isSafeInteger(comparison.driftCount)||comparison.driftCount<0)
+            throw Error('Quarantined comparison evidence mismatch');
           if(Number(process.argv[2])!==0||v.high||v.critical)throw Error('Minimal build subset still blocked');
+          if(comparison.driftCount)throw Error('Minimal build subset coordinate or runtime metadata drift; independent review required');
           // The original full-graph gate remains fatal. Never use this trial
           // for installation or hosted work until its exact lock is reviewed.
           NODE
