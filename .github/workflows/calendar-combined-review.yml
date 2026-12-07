@@ -372,6 +372,65 @@ jobs:
              Object.hasOwn(r.vulnerabilities||{},'pg')||Object.hasOwn(r.vulnerabilities||{},'next'))
             throw Error('Proposed integrated dependency gate not passed');
           NODE
+      - name: Audit exact integrated build-tool and runtime graph (scratch only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          trial="$REVIEW_SCRATCH/pg-remediation"
+          full="$REVIEW_SCRATCH/full-build-graph-audit"
+          mkdir "$full"
+          node - "$trial" "$full" <<'NODE'
+          const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+          const [trial,full]=process.argv.slice(2);
+          const raw=fs.readFileSync(path.join(trial,'package-lock.json'));
+          const digest=crypto.createHash('sha256').update(raw).digest('hex');
+          if(digest!=='8d3732e9b2c3d12735ea1d14459c3b67b420cefca363ce7091cced6197362ffc')
+            throw Error('Integrated graph drift before full audit');
+          const graph=JSON.parse(raw);
+          if(!Object.keys(graph.packages).some(k=>k&&graph.packages[k].dev===true))
+            throw Error('Missing build dependency closure');
+          for(const n of ['package.json','package-lock.json','user.npmrc','global.npmrc'])
+            fs.copyFileSync(path.join(trial,n),path.join(full,n),fs.constants.COPYFILE_EXCL);
+          NODE
+          cd "$full"
+          set +e
+          env -i PATH="$PATH" HOME="$full" npm audit --package-lock-only --include=dev --audit-level=high --json --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$full/user.npmrc" --globalconfig="$full/global.npmrc" > report.json 2> audit.stderr
+          rc=$?
+          set -e
+          node - "$rc" <<'NODE'
+          const fs=require('node:fs'),crypto=require('node:crypto');
+          const raw=fs.readFileSync('package-lock.json');
+          const digest=crypto.createHash('sha256').update(raw).digest('hex');
+          if(digest!=='8d3732e9b2c3d12735ea1d14459c3b67b420cefca363ce7091cced6197362ffc'||
+             fs.existsSync('node_modules'))throw Error('Unexpected audit mutation or installation');
+          let r;try{r=JSON.parse(fs.readFileSync('report.json','utf8'))}catch{throw Error('Full dependency audit unavailable')}
+          const v=r.metadata?.vulnerabilities,d=r.metadata?.dependencies;
+          const levels=['info','low','moderate','high','critical'];
+          if(r.error||r.auditReportVersion!==2||!v||[...levels,'total'].some(k=>!Number.isSafeInteger(v[k])||v[k]<0)||
+             v.total!==levels.reduce((sum,k)=>sum+v[k],0)||
+             !Number.isSafeInteger(d?.dev)||d.dev<1||!Number.isSafeInteger(d?.prod)||d.prod<1||
+             !r.vulnerabilities||typeof r.vulnerabilities!=='object'||Array.isArray(r.vulnerabilities)||
+             Object.keys(r.vulnerabilities).length!==v.total)throw Error('Invalid full dependency audit');
+          const graph=JSON.parse(raw).packages;
+          const counts=Object.fromEntries(levels.map(k=>[k,0]));
+          const findings=[];
+          for(const [name,entry] of Object.entries(r.vulnerabilities)){
+            if(!/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name)||
+               entry?.name!==name||!Object.hasOwn(counts,entry.severity)||
+               !Array.isArray(entry.nodes)||!entry.nodes.length||
+               entry.nodes.some(p=>typeof p!=='string'||!Object.hasOwn(graph,p)||
+                 !(p==='node_modules/'+name||p.endsWith('/node_modules/'+name))))throw Error('Unexpected audit inventory');
+            counts[entry.severity]++;
+            findings.push({package:name,severity:entry.severity,
+              devOnly:entry.nodes.every(p=>graph[p].dev===true)});
+          }
+          if(levels.some(k=>counts[k]!==v[k]))throw Error('Full audit severity mismatch');
+          console.log(JSON.stringify({scope:'exact proposed integrated full build and runtime lock; no installation',
+            lockSha256:digest,productionDependencies:d.prod,developmentDependencies:d.dev,
+            ...Object.fromEntries([...levels,'total'].map(k=>[k,v[k]])),findings}));
+          if(Number(process.argv[2])!==0||v.high||v.critical)
+            throw Error('Integrated full dependency high/critical gate not passed');
+          NODE
       - name: Exercise exact proposed PostgreSQL Pool bridge without connections
         shell: bash
         run: |
