@@ -261,7 +261,15 @@ function exportReview(manifestPath) {
       if (sha(fs.readFileSync(target)) !== sha(data)) throw Error('Export readback mismatch: '+name);
       return {name,exported,sha256:sha(data),bytes:data.length};
     });
-    const index = {version:1,baseManifestSha256:EXPECTED,reviewOnly:true,sqlExecuted:false,files:inventory};
+    // The loader contains security-relevant overlays and build-stamp code, so
+    // preserve its exact bytes as part of the reviewer evidence too.
+    const loaderBytes=fs.readFileSync(__filename);
+    const loaderName='REVIEW-LOADER.cjs.txt';
+    const loaderPath=path.join(dir,loaderName);
+    fs.writeFileSync(loaderPath,loaderBytes,{flag:'wx',mode:0o600});
+    if(!fs.readFileSync(loaderPath).equals(loaderBytes))throw Error('Review loader readback mismatch');
+    const index = {version:1,baseManifestSha256:EXPECTED,reviewOnly:true,sqlExecuted:false,
+      loader:{exported:loaderName,sha256:sha(loaderBytes),bytes:loaderBytes.length},files:inventory};
     fs.writeFileSync(path.join(dir,'REVIEW-INVENTORY.json'),JSON.stringify(index,null,2)+'\n',{flag:'wx',mode:0o600});
     return {dir,index};
   } catch(err) { fs.rmSync(dir,{recursive:true,force:true}); throw err; }
@@ -303,6 +311,25 @@ function scanReviewCredentials(entries) {
 // Build-only emitter: the caller must execute in the independently reviewed
 // Netlify build command with git rev-parse HEAD from the checked-out tree.
 // No runtime environment, request data, approval pin or secret is serialized.
+function readCleanCheckoutCommit(cwd) {
+  // No caller-supplied git directory, index, config or alternate object store.
+  const env={PATH:process.env.PATH||'/usr/bin:/bin',HOME:process.env.HOME||'/nonexistent',
+    GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',LANG:'C'};
+  const git=args=>cp.execFileSync('git',args,{cwd,env,encoding:'utf8',
+    stdio:['ignore','pipe','ignore'],timeout:10000}).trim();
+  try {
+    const root=git(['rev-parse','--show-toplevel']);
+    if(fs.realpathSync(root)!==fs.realpathSync(cwd))throw Error('root');
+    const head=git(['rev-parse','--verify','HEAD']);
+    if(!/^[0-9a-f]{40}$/.test(head))throw Error('sha');
+    // Detect tracked staged/unstaged drift, including ignored-by-index flags.
+    const flags=git(['ls-files','-v']);
+    if(flags.split('\n').some(line=>line&&!line.startsWith('H ')))throw Error('index flags');
+    git(['diff','--no-ext-diff','--no-textconv','--quiet','HEAD','--']);
+    return head;
+  } catch {throw Error('Clean native calendar checkout identity unavailable');}
+}
+
 // Synthetic execution proves format/validation only, not platform provenance.
 function renderNativeBuildStamp(meta, checkedOutCommit) {
   const own = name => Object.hasOwn(meta,name) ? meta[name] : undefined;
@@ -317,6 +344,25 @@ function renderNativeBuildStamp(meta, checkedOutCommit) {
 }
 function exerciseNativeBuildStamp(temp) {
   const assert=require('node:assert/strict');
+  const checkout=fs.mkdtempSync(path.join(temp,'checkout-'));
+  const env={PATH:process.env.PATH||'/usr/bin:/bin',HOME:temp,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',LANG:'C'};
+  const git=args=>cp.execFileSync('git',args,{cwd:checkout,env,encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:10000}).trim();
+  git(['init','-q']);
+  const tracked=path.join(checkout,'candidate.txt');
+  fs.writeFileSync(tracked,'synthetic review source\n');
+  git(['add','candidate.txt']);
+  git(['-c','user.name=Synthetic Review','-c','user.email=review@example.invalid','commit','-qm','synthetic checkout']);
+  const actualHead=git(['rev-parse','HEAD']);
+  assert.equal(readCleanCheckoutCommit(checkout),actualHead);
+  fs.appendFileSync(tracked,'dirty\n');
+  assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
+  git(['add','candidate.txt']);
+  assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
+  git(['reset','--hard','HEAD']);
+  git(['update-index','--assume-unchanged','candidate.txt']);
+  assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
+  git(['update-index','--no-assume-unchanged','candidate.txt']);
+  assert.equal(readCleanCheckoutCommit(checkout),actualHead);
   const meta={NETLIFY:'true',SITE_ID:'00000000-0000-4000-8000-000000000001',DEPLOY_ID:'a'.repeat(24),
     COMMIT_REF:'b'.repeat(40),CONTEXT:'branch-deploy',UNRELATED:'synthetic-not-exported'};
   const expected={siteId:meta.SITE_ID,deployId:meta.DEPLOY_ID,commitSha:meta.COMMIT_REF,deployContext:meta.CONTEXT};
@@ -335,7 +381,7 @@ function exerciseNativeBuildStamp(temp) {
   const built=require(target);
   assert.deepEqual(built,expected);assert.ok(Object.isFrozen(built));
   assert.match(renderNativeBuildStamp({...meta,CONTEXT:'deploy-preview'},meta.COMMIT_REF),/deploy-preview/);
-  console.log(JSON.stringify({scope:'synthetic build metadata only',nativeBuildStampGenerated:true,checkedOutCommitMatch:true,unrelatedFieldsExcluded:true,actualNetlifyBuild:false}));
+  console.log(JSON.stringify({scope:'synthetic build metadata only',nativeBuildStampGenerated:true,checkedOutCommitMatch:true,unrelatedFieldsExcluded:true,actualNetlifyBuild:false,syntheticGitCheckoutVerified:true,trackedDriftRejected:true}));
 }
 function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
   const entries = loadEntries(manifestPath,expected,expectedCount);
@@ -347,6 +393,11 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
       const index = JSON.parse(fs.readFileSync(path.join(exported.dir,'REVIEW-INVENTORY.json'),'utf8'));
       if (index.files.length !== entries.length || index.baseManifestSha256 !== EXPECTED ||
           index.reviewOnly !== true || index.sqlExecuted !== false) throw Error('Review inventory mismatch');
+      const loaderBytes=fs.readFileSync(__filename);
+      if(index.loader?.exported!=='REVIEW-LOADER.cjs.txt'||index.loader.sha256!==sha(loaderBytes)||
+         index.loader.bytes!==loaderBytes.length||
+         !fs.readFileSync(path.join(exported.dir,index.loader.exported)).equals(loaderBytes))
+        throw Error('Review loader provenance mismatch');
       for (let i=0;i<entries.length;i++) {
         const [name,data]=entries[i], record=index.files[i];
         if (record.name!==name || record.exported!=='sources/'+name+'.txt' ||
@@ -390,7 +441,9 @@ function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCou
 module.exports={run,exportReview,renderNativeBuildStamp};
 if(require.main===module){
   if(process.argv.length===4 && process.argv[2]==='--emit-native-build-stamp') {
-    process.stdout.write(renderNativeBuildStamp(process.env,process.argv[3]));
+    const actualHead=readCleanCheckoutCommit(process.cwd());
+    if(actualHead!==process.argv[3])throw Error('Native calendar checkout identity mismatch');
+    process.stdout.write(renderNativeBuildStamp(process.env,actualHead));
   } else if(process.argv.length===4 && process.argv[2]==='--extract-review') {
     const {dir,index}=exportReview(process.argv[3]);
     console.log(JSON.stringify({directory:dir,reviewEntryCount:index.files.length,reviewOnly:true,sqlExecuted:false}));
