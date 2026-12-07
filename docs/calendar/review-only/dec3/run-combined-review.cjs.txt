@@ -323,9 +323,15 @@ function readCleanCheckoutCommit(cwd) {
     const head=git(['rev-parse','--verify','HEAD']);
     if(!/^[0-9a-f]{40}$/.test(head))throw Error('sha');
     // Detect tracked staged/unstaged drift, including ignored-by-index flags.
-    const flags=git(['ls-files','-v']);
-    if(flags.split('\n').some(line=>line&&!line.startsWith('H ')))throw Error('index flags');
-    git(['diff','--no-ext-diff','--no-textconv','--quiet','HEAD','--']);
+    const flags=git(['ls-files','-v','-z']);
+    if(flags.split('\0').some(line=>line&&!line.startsWith('H ')))throw Error('index flags');
+    // Compare index and worktree separately: a staged edit canceled by an
+    // unstaged edit can leave a combined HEAD/worktree diff empty.
+    git(['diff','--cached','--no-ext-diff','--no-textconv','--quiet','HEAD','--']);
+    git(['diff','--no-ext-diff','--no-textconv','--quiet','--']);
+    // Reject unexpected nonignored source files before generating artifacts.
+    // Ignored build/dependency inputs still require independent provenance.
+    if(git(['ls-files','--others','--exclude-standard','-z']))throw Error('untracked inputs');
     return head;
   } catch {throw Error('Clean native calendar checkout identity unavailable');}
 }
@@ -358,7 +364,16 @@ function exerciseNativeBuildStamp(temp) {
   assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
   git(['add','candidate.txt']);
   assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
+  // Staged change + opposite unstaged change: HEAD/worktree alone is clean.
+  fs.writeFileSync(tracked,'synthetic review source\n');
+  git(['diff','--quiet','HEAD','--']);
+  assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
   git(['reset','--hard','HEAD']);
+  const extra=path.join(checkout,'unexpected-source.js');
+  fs.writeFileSync(extra,'// synthetic unexpected source\n');
+  assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
+  fs.unlinkSync(extra);
+  assert.equal(readCleanCheckoutCommit(checkout),actualHead);
   git(['update-index','--assume-unchanged','candidate.txt']);
   assert.throws(()=>readCleanCheckoutCommit(checkout),/checkout identity unavailable/);
   git(['update-index','--no-assume-unchanged','candidate.txt']);
@@ -381,7 +396,7 @@ function exerciseNativeBuildStamp(temp) {
   const built=require(target);
   assert.deepEqual(built,expected);assert.ok(Object.isFrozen(built));
   assert.match(renderNativeBuildStamp({...meta,CONTEXT:'deploy-preview'},meta.COMMIT_REF),/deploy-preview/);
-  console.log(JSON.stringify({scope:'synthetic build metadata only',nativeBuildStampGenerated:true,checkedOutCommitMatch:true,unrelatedFieldsExcluded:true,actualNetlifyBuild:false,syntheticGitCheckoutVerified:true,trackedDriftRejected:true}));
+  console.log(JSON.stringify({scope:'synthetic build metadata only',nativeBuildStampGenerated:true,checkedOutCommitMatch:true,unrelatedFieldsExcluded:true,actualNetlifyBuild:false,syntheticGitCheckoutVerified:true,trackedDriftRejected:true,cancelingIndexDriftRejected:true,nonignoredUntrackedRejected:true}));
 }
 function run(manifestPath, compiler, typesRoot, expected = EXPECTED, expectedCount = 42) {
   const entries = loadEntries(manifestPath,expected,expectedCount);
