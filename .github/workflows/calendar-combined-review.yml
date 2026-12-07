@@ -470,14 +470,7 @@ jobs:
             targets.push({name,severity:e.severity,affected:e.nodes.map(p=>({path:p,version:graph[p].version})),fix:target,parents});
           }
           console.log(JSON.stringify({scope:'full graph severe advisory fix targets and declaring parents; no approval',targets}));
-          // The disposable Next fixture uses the native browser, Node probe,
-          // TypeScript and Tailwind/PostCSS, not ESLint, Vitest, Vite, Supabase
-          // CLI, wait-on or the standalone QR image test tools.
-          // Keep the exact baseline Playwright root as a metadata anchor:
-          // removing it changed Next's optional peer classification for
-          // four unchanged package coordinates in run 47888029521.
-          // Do not waive any comparison or audit gate, install the subset,
-          // or modify the repository dependency graph in this trial.
+          // Scratch-only subset; pin Playwright to preserve peer metadata.
           const keep=['@playwright/test','@tailwindcss/postcss','@types/node','@types/papaparse','@types/pngjs','@types/qrcode','@types/react','@types/react-dom','tailwindcss','typescript'];
           const dev={};
           for(const name of keep){
