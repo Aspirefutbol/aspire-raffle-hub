@@ -578,7 +578,8 @@ jobs:
           cp "$GITHUB_WORKSPACE/next.config.ts" next.config.ts
           mkdir -p app/calendar/aspire-south
           # Disposable test fixture for the existing route, not a second product.
-          # The real layout, session proxy, Netlify and real origin are not copied.
+          # The real layout, Netlify and real origin are not copied.
+          # The original session proxy and its dependencies are copied below.
           cat > app/layout.tsx <<'TSX'
           import type {ReactNode} from 'react';
           export default function Layout({children}:{children:ReactNode}){
@@ -595,29 +596,49 @@ jobs:
             return <AspireSouthTestCalendar expectedOrigin="https://synthetic.example"/>;
           }
           TSX
-          cat > proxy.ts <<'TS'
-          import {NextRequest,NextResponse} from 'next/server';
-          import {createReviewCalendarPageGate,createReviewCalendarDocumentHandler} from './lib/calendar/stripe-test-page-gate';
+          # Scratch-only integration of the actual root proxy. Keep the original
+          # matcher and delegation verbatim for every unrelated route.
+          mkdir -p lib/supabase lib/database
+          cp "$GITHUB_WORKSPACE/lib/supabase/proxy.ts" lib/supabase/proxy.ts
+          cp "$GITHUB_WORKSPACE/lib/env.ts" lib/env.ts
+          cp "$GITHUB_WORKSPACE/lib/database/types.gen.ts" lib/database/types.gen.ts
+          node - "$GITHUB_WORKSPACE/proxy.ts" <<'NODE'
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          let source=fs.readFileSync(process.argv[2],'utf8');
+          const patch=(from,to)=>{
+            assert.equal(source.split(from).length,2,'Original proxy changed; review integration delta');
+            source=source.replace(from,to);
+          };
+          patch('import type { NextRequest } from "next/server";',
+            'import { NextResponse, type NextRequest } from "next/server";');
+          patch('export async function proxy(request: NextRequest) {',
+            `import {createReviewCalendarPageGate,createReviewCalendarDocumentHandler} from './lib/calendar/stripe-test-page-gate';
+          import {reviewNativeFunctionConfig} from './lib/calendar/stripe-test-calendar-composition';
           const identity={siteId:'00000000-0000-4000-8000-000000000001',deployId:'a'.repeat(24),commitSha:'b'.repeat(40)};
           const origin='https://synthetic.example';
           const gate=createReviewCalendarPageGate({...identity,origin},identity);
-          export async function proxy(request:NextRequest){
-            // Loopback fixture mapping only; never use this mapping in a real mount.
-            const synthetic=new Request(origin+request.nextUrl.pathname+request.nextUrl.search,{method:request.method});
-            try{
-              const admission=gate(synthetic);
-              const h=new Headers(request.headers);
-              for(const name of ['x-nonce','content-security-policy'])h.delete(name);
-              for(const [name,value] of Object.entries(admission.renderHeaders))h.set(name,value);
-              const response=NextResponse.next({request:{headers:h}});
-              for(const [name,value] of Object.entries(admission.responseHeaders))response.headers.set(name,value);
-              return response;
-            }catch{
-              return createReviewCalendarDocumentHandler(gate,async()=>{throw Error('Fixture rejected')})(synthetic);
-            }
-          }
-          export const config={matcher:['/calendar/aspire-south']};
-          TS
+          const apiPaths=new Set<string>(reviewNativeFunctionConfig.path);
+          export async function proxy(request: NextRequest) {
+            // OFFLINE FIXTURE ONLY. Real mount must validate platform identity
+            // and original origin before this branch, and register native paths.
+            if(apiPaths.has(request.nextUrl.pathname))return NextResponse.next();
+            if(request.nextUrl.pathname==='/calendar/aspire-south'){
+              const synthetic=new Request(origin+request.nextUrl.pathname+request.nextUrl.search,{method:request.method});
+              try{
+                const admission=gate(synthetic);
+                const h=new Headers(request.headers);
+                for(const name of ['x-nonce','content-security-policy'])h.delete(name);
+                for(const [name,value] of Object.entries(admission.renderHeaders))h.set(name,value);
+                const response=NextResponse.next({request:{headers:h}});
+                for(const [name,value] of Object.entries(admission.responseHeaders))response.headers.set(name,value);
+                return response;
+              }catch{
+                return createReviewCalendarDocumentHandler(gate,async()=>{throw Error('Fixture rejected')})(synthetic);
+              }
+            }`);
+          assert.ok(source.includes('return updateSession(request);'),'Original delegation lost');
+          fs.writeFileSync('proxy.ts',source,{flag:'wx'});
+          NODE
           # Exercise the exact native admission/runtime through real local HTTP.
           # This fixture supplies fictional context and never becomes a Netlify
           # registration or production route. Native pg connections are trapped.
@@ -699,6 +720,10 @@ jobs:
           const cli=path.join(process.cwd(),'node_modules/next/dist/bin/next');
           async function main(){
             assert.equal(require('next/package.json').version,'16.5.0');
+            // Fictional public configuration only; no external network is available.
+            process.env.NEXT_PUBLIC_SUPABASE_URL='https://supabase-fixture.invalid';
+            process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY='synthetic-public-placeholder';
+            process.env.NEXT_PUBLIC_SITE_URL='https://calendar-fixture.netlify.app';
             const build=cp.spawnSync(process.execPath,[cli,'build','--webpack'],{stdio:'inherit',timeout:180000});
             assert.equal(build.status,0,'Actual Next fixture build failed');
             const child=cp.spawn(process.execPath,[cli,'start','-H','127.0.0.1','-p','31337'],{stdio:'inherit'});
@@ -754,7 +779,25 @@ jobs:
                 assert.equal(response.headers.get('x-fixture-provider-calls'),String(providerCalls),label+' provider calls');
                 assert.equal(await response.text(),'');
               }
-              await denied(await call('expiry'),404,0,0,'private expiry before init');
+              // Non-allowlisted paths must retain the real session proxy, not
+              // reach the calendar API or gain a public exemption.
+              const privatePath=async(path)=>{
+                const response=await call(path);
+                assert.equal(response.status,307,path+' must use original anonymous redirect');
+                assert.equal(new URL(response.headers.get('location')).pathname,'/login');
+                assert.equal(response.headers.get('x-fixture-loads'),null);
+              };
+              await privatePath('expiry');
+              await privatePath('reserve-extra');
+              const other=await fetch('http://127.0.0.1:31337/calendar/private?test=1',{redirect:'manual',signal:AbortSignal.timeout(5000)});
+              assert.equal(other.status,307);
+              const target=new URL(other.headers.get('location'));
+              assert.equal(target.pathname,'/login');
+              assert.equal(target.searchParams.get('next'),'/calendar/private?test=1');
+              const alias=await fetch('http://127.0.0.1:31337/calendar/private?test=1',{
+                headers:{'x-forwarded-host':'abc--calendar-fixture.netlify.app'},redirect:'manual',signal:AbortSignal.timeout(5000)});
+              assert.equal(alias.status,307);
+              assert.equal(alias.headers.get('location'),'https://calendar-fixture.netlify.app/calendar/private?test=1');
               await denied(await call('reserve?x=1'),404,0,0,'query rejected');
               await denied(await call('reserve','GET'),405,0,0,'method rejected');
               await denied(await call('inventory','GET'),405,0,0,'inventory GET rejected');
@@ -766,7 +809,7 @@ jobs:
                 call('financial-webhook','POST',{'stripe-signature':'invalid'})]);
               for(const response of bad)await denied(response,503,1,4,'invalid signature with JSON media');
               await denied(await call('financial-webhook','POST',{'stripe-signature':'invalid','content-type':'text/plain'}),400,1,4,'invalid media');
-              await denied(await call('expiry'),404,1,4,'private expiry after init');
+              await privatePath('expiry');
               // Sign exact UTF-8 bytes, including whitespace and a non-ASCII
               // field. The account-mismatch mock is reached only after HMAC
               // and event validation. No payment or ledger write is simulated.
@@ -790,7 +833,7 @@ jobs:
                 data:{object:{object:'checkout.session',id:'cs_test_fixture123',payment_intent:'pi_fixture123',currency:'usd',mode:'payment',livemode:false,payment_status:'paid',amount_total:500,client_reference_id:reservation,metadata:{reservation_id:reservation}}}}));
               await denied(await send(completed,sign(completed)),503,1,4,'signed completion reaches wrong-account mock',3);
               await denied(await send(raw,sig),503,1,4,'replayed delivery cannot acknowledge wrong account',4);
-              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
+              console.log(JSON.stringify({scope:'actual Next production-mode dynamic HTML and native admission via HTTP; disposable loopback fixture only',next:'16.5.0',nonceForwarding:true,nonceFresh:true,legacyQueryDenied:true,apiAdmission:true,originalSessionProxyPreserved:true,privateExpiryDelegated:true,nonCalendarAliasRedirect:true,invalidWebhookDenied:true,signedRawHttpVerified:true,wrongAccountMockDenied:true,providerMockCalls:4,sharedLoads:1,pgPools:4,networkConnectAttempts:0,externalNetwork:false,sqlExecuted:false,hostedRouteMounted:false}));
             }finally{child.kill('SIGTERM');}
           }
           main().catch(e=>{console.error(e.message);process.exitCode=1});
