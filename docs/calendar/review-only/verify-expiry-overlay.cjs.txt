@@ -1,0 +1,78 @@
+'use strict';
+// Inert review-only verifier. No files written, SQL applied, dependencies installed, or providers called.
+// From repo root: node < docs/calendar/review-only/verify-expiry-overlay.cjs.txt
+const {execFileSync}=require('node:child_process');
+const {createHash}=require('node:crypto');
+const {Buffer}=require('node:buffer');
+const PIN={
+  "base": "1554ae047dbce3704f10228be6c7b28c5be97945",
+  "overlayBlob": "798aebd61dd0562bc3bc7bdd3c0cb935326e1be5",
+  "reviewHeads": {
+    "19": "909e7647530a197f2f5fd9ddf43be003140bdeb9",
+    "45": "cf718120397fd7e88eddf7994920e6756563d197",
+    "48": "4241e8106c749e23ccb597cf24369c8e7b5e9653"
+  },
+  "paths": {
+    "docs/calendar/review-only/dec3/pilot-scope-review.sql.txt": "612022263bdaaf0c67073fd1460d70e8477e7856",
+    "docs/calendar/review-only/dec3/stripe-test-settlement-pool.ts.txt": "33891a7def342bc3f2006ccf025a8c7f78aa63e2",
+    "docs/calendar/review-only/dec3/runtime-privilege-gate.sql.txt": "9fe886499e98dfd63727c0d0f09b21e289a16e2b",
+    "docs/calendar/review-only/dec3/financial-expiry-runtime-privilege-review.sql.txt": "595ab322631864d45f3d0dd637d5bbfef4f38b08"
+  }
+};
+const OVERLAY_HEAD="8841e898989dc0835f5329ef52c88b71986e6082";
+const OVERLAY_PATH="docs/calendar/review-only/expiry-later-diff-1554ae04.json";
+const EXPECTED=[
+  {
+    "path": "docs/calendar/review-only/dec3/pilot-scope-review.sql.txt",
+    "baseBlob": "612022263bdaaf0c67073fd1460d70e8477e7856",
+    "postBlob": "04d6fa5f8ce017ed1cf20b278334e14428f8317d",
+    "anchors": 3
+  },
+  {
+    "path": "docs/calendar/review-only/dec3/stripe-test-settlement-pool.ts.txt",
+    "baseBlob": "33891a7def342bc3f2006ccf025a8c7f78aa63e2",
+    "postBlob": "19f99dd47918d7cdef346bce672657c7934b6dd2",
+    "anchors": 6
+  },
+  {
+    "path": "docs/calendar/review-only/dec3/runtime-privilege-gate.sql.txt",
+    "baseBlob": "9fe886499e98dfd63727c0d0f09b21e289a16e2b",
+    "postBlob": "24a42d8b50664fa4f1d6013ea6c183cf3c4dd8cc",
+    "anchors": 6
+  },
+  {
+    "path": "docs/calendar/review-only/dec3/financial-expiry-runtime-privilege-review.sql.txt",
+    "baseBlob": "595ab322631864d45f3d0dd637d5bbfef4f38b08",
+    "postBlob": "4a544a5bbb3536f497d9a4d2bd9fd979349de126",
+    "anchors": 1
+  }
+];
+function verify(raw,load,hash,pin){
+ if(hash(raw)!==pin.overlayBlob)throw Error("Overlay blob mismatch");
+ const o=JSON.parse(raw);
+ if(o.status!=="REVIEW_ONLY_NOT_APPLIED_NOT_APPROVED"||o.baseCommit!==pin.base||Object.keys(pin.reviewHeads).some(k=>o.originalReviewHeads[k]!==pin.reviewHeads[k]))throw Error("Review identity mismatch");
+ if(!Array.isArray(o.edits)||o.edits.length!==Object.keys(pin.paths).length)throw Error("Unexpected file count");
+ const seen=new Set(),results=[];
+ for(const e of o.edits){
+  if(!Object.prototype.hasOwnProperty.call(pin.paths,e.path)||seen.has(e.path)||e.baseBlob!==pin.paths[e.path])throw Error("Unexpected path or base blob");
+  seen.add(e.path);
+  let s=load(e.path);
+  if(typeof s!=="string"||hash(s)!==e.baseBlob)throw Error("Source blob mismatch: "+e.path);
+  if(!Array.isArray(e.replacements)||!e.replacements.length)throw Error("Missing anchors");
+  for(const {before,after} of e.replacements){
+   if(typeof before!=="string"||!before.length||typeof after!=="string"||after===before)throw Error("Invalid anchor");
+   const i=s.indexOf(before);
+   if(i<0||s.indexOf(before,i+1)!==-1)throw Error("Anchor missing or ambiguous: "+e.path);
+   s=s.slice(0,i)+after+s.slice(i+before.length);
+  }
+  const postBlob=hash(s);
+  if(postBlob===e.baseBlob)throw Error("No net change");
+  results.push({path:e.path,baseBlob:e.baseBlob,postBlob,anchors:e.replacements.length});
+ }
+ return results;
+}
+function read(ref,p){return execFileSync('git',['show',ref+':'+p],{encoding:'utf8',maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']});}
+function hash(s){const b=Buffer.from(s,'utf8');return createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex');}
+const result=verify(read(OVERLAY_HEAD,OVERLAY_PATH),p=>read(PIN.base,p),hash,PIN);
+if(JSON.stringify(result)!==JSON.stringify(EXPECTED))throw Error('Postimage identity mismatch');
+process.stdout.write(JSON.stringify({status:'REVIEW_ONLY_HASHES_VERIFIED_NOT_APPLIED',overlayHead:OVERLAY_HEAD,base:PIN.base,files:result},null,2)+'\n');

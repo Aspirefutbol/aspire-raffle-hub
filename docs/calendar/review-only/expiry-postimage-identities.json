@@ -1,0 +1,39 @@
+{
+  "status": "REVIEW_ONLY_IN_MEMORY_POSTIMAGE_IDENTITIES_NOT_APPLIED",
+  "overlayHead": "8841e898989dc0835f5329ef52c88b71986e6082",
+  "overlayBlob": "798aebd61dd0562bc3bc7bdd3c0cb935326e1be5",
+  "base": "1554ae047dbce3704f10228be6c7b28c5be97945",
+  "originalReviewHeads": {
+    "19": "909e7647530a197f2f5fd9ddf43be003140bdeb9",
+    "45": "cf718120397fd7e88eddf7994920e6756563d197",
+    "48": "4241e8106c749e23ccb597cf24369c8e7b5e9653"
+  },
+  "files": [
+    {
+      "path": "docs/calendar/review-only/dec3/pilot-scope-review.sql.txt",
+      "baseBlob": "612022263bdaaf0c67073fd1460d70e8477e7856",
+      "postBlob": "04d6fa5f8ce017ed1cf20b278334e14428f8317d",
+      "anchors": 3
+    },
+    {
+      "path": "docs/calendar/review-only/dec3/stripe-test-settlement-pool.ts.txt",
+      "baseBlob": "33891a7def342bc3f2006ccf025a8c7f78aa63e2",
+      "postBlob": "19f99dd47918d7cdef346bce672657c7934b6dd2",
+      "anchors": 6
+    },
+    {
+      "path": "docs/calendar/review-only/dec3/runtime-privilege-gate.sql.txt",
+      "baseBlob": "9fe886499e98dfd63727c0d0f09b21e289a16e2b",
+      "postBlob": "24a42d8b50664fa4f1d6013ea6c183cf3c4dd8cc",
+      "anchors": 6
+    },
+    {
+      "path": "docs/calendar/review-only/dec3/financial-expiry-runtime-privilege-review.sql.txt",
+      "baseBlob": "595ab322631864d45f3d0dd637d5bbfef4f38b08",
+      "postBlob": "4a544a5bbb3536f497d9a4d2bd9fd979349de126",
+      "anchors": 1
+    }
+  ],
+  "assertions": 29,
+  "evidence": "Exact source retrieved from frozen Git commit; Git blob SHA-1 independently recomputed in JavaScript; deterministic transform plus negative assertions executed in memory. Node wrapper, SQL parser, compiler, actual PostgreSQL, Stripe, browser and hosted tests not executed. No working tree exports."
+}
