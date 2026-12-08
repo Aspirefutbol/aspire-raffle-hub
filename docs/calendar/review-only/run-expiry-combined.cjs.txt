@@ -76,6 +76,29 @@ function stageRecoveredTests(zipPath,packed64,temp,env){
  }finally{fs.rmSync(zip,{force:true});}
 }
 
+const MATRIX_REF='7e57f669235c3a0187e81ef1448542ad871e49d7';
+const MATRIX_PATH='docs/calendar/review-only/browser-price-matrix.cjs.txt';
+const MATRIX_RAW_SHA='3da4353700a00a584e321c791db4d3fd842f1db859416301b14bdec80edc17ee';
+const MATRIX_TEST_SHA='9e1010a3268de85db494b17521c346047821afc21fd34f25ee18c9ae6dd5fc76';
+const MATRIX_NAME='browser-price-matrix.test.cjs';
+function composeMatrix(raw){
+ if(sha256(raw)!==MATRIX_RAW_SHA)throw Error('Browser matrix preimage mismatch');
+ const source=raw.toString('utf8'),anchor='const dir=process.argv[2];';
+ if(source.split(anchor).length!==2)throw Error('Browser matrix anchor mismatch');
+ const result=Buffer.from(source.replace(anchor,()=>"const dir=path.join(__dirname,'compiled');"),'utf8');
+ if(sha256(result)!==MATRIX_TEST_SHA)throw Error('Browser matrix postimage mismatch');
+ return result;
+}
+function extendMatrixLoader(composed){
+ let source=composed.toString('utf8');
+ const anchor='  return entries;\n}\n// Reviewer export';
+ const count="if (entries.length !== 72) throw Error('Credential scan requires exact combined review entries');";
+ if(source.split(anchor).length!==2||source.split(count).length!==2||source.includes(MATRIX_NAME))throw Error('Browser matrix loader anchor mismatch');
+ const insertion='  if (expected === EXPECTED) {\n    const name='+JSON.stringify(MATRIX_NAME)+', data=fs.readFileSync(path.join(path.dirname(manifestPath),name+".txt"));\n    if(sha(data)!=='+JSON.stringify(MATRIX_TEST_SHA)+' || entries.some(e=>e[0]===name))throw Error("Browser matrix checksum or layout mismatch");\n    entries.push([name,data]);\n  }\n';
+ source=source.replace(anchor,()=>insertion+anchor).replace(count,()=>count.replace('72','73'));
+ return Buffer.from(source,'utf8');
+}
+
 function main(args){
  const [mode,compiler,types,archive]=args;
  if(!(mode==='--extract-review'&&args.length===2)&&!(mode==='--mock-test'&&args.length===4))throw Error('Usage: --extract-review /absolute/original.zip OR --mock-test /absolute/tsc /absolute/@types /absolute/original.zip');
@@ -88,8 +111,9 @@ function main(args){
   const git=a=>cp.execFileSync('git',a,{cwd,env,stdio:['ignore','pipe','ignore'],timeout:15000,maxBuffer:16*1024*1024});
   const get=(ref,file)=>git(['show',ref+':'+file]);
   const expiryComposed=compose(get(BASE,PREFIX+LOADER),get(DELTA,OVERLAY));
-  const composed=extendLoader(expiryComposed);
+  const composed=extendMatrixLoader(extendLoader(expiryComposed));
   stageRecoveredTests(zipPath,get(SCOPE_REF,PREFIX+'scope-delta.json.gz.b64'),temp,env);
+  fs.writeFileSync(path.join(temp,MATRIX_NAME+'.txt'),composeMatrix(get(MATRIX_REF,MATRIX_PATH)),{flag:'wx',mode:0o600});
   const manifest=get(BASE,PREFIX+MANIFEST);
   if(blob(manifest)!==PINS.manifest)throw Error('Pinned manifest mismatch');
   fs.writeFileSync(path.join(temp,MANIFEST),manifest,{flag:'wx',mode:0o600});
@@ -103,7 +127,7 @@ function main(args){
   }
   const entry=path.join(temp,'run-combined-review.cjs');
   fs.writeFileSync(entry,composed,{flag:'wx',mode:0o600});
-  console.log(JSON.stringify({reviewOnly:true,base:BASE,laterDiff:DELTA,expiryLoaderBlob:blob(expiryComposed),loaderBlob:blob(composed),scopeDelta:SCOPE_REF,recoveredScopeTests:3,mode,sqlExecuted:false}));
+  console.log(JSON.stringify({reviewOnly:true,base:BASE,laterDiff:DELTA,expiryLoaderBlob:blob(expiryComposed),loaderBlob:blob(composed),scopeDelta:SCOPE_REF,recoveredScopeTests:3,browserMatrixRef:MATRIX_REF,browserMatrixSha256:MATRIX_TEST_SHA,mode,sqlExecuted:false}));
   const childArgs=mode==='--extract-review'?[entry,'--extract-review',path.join(temp,MANIFEST)]:[entry,path.join(temp,MANIFEST),...resolved];
   // Export directories must survive removal of the private input scratch.
   // The original loader creates its own private export under OS /tmp.
@@ -111,5 +135,5 @@ function main(args){
   if(child.error||child.status!==0)throw Error('Combined offline loader did not complete successfully');
  } finally{fs.rmSync(temp,{recursive:true,force:true});}
 }
-module.exports={blob,compose,recoverScopedTest,extendLoader,stageRecoveredTests};
+module.exports={blob,compose,recoverScopedTest,extendLoader,stageRecoveredTests,composeMatrix,extendMatrixLoader};
 if(require.main===module)main(process.argv.slice(2));
