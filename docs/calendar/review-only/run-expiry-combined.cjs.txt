@@ -23,9 +23,63 @@ function compose(before,delta,pins=PINS){
  if(blob(result)!==pins.after)throw Error('Composed loader identity mismatch');
  return result;
 }
+
+const ZIP_SHA='c48aa84d901751205739073365a700a7925674921b4ddbe1def35038e28558db';
+const SCOPE_REF='6ea28810de628a35a457d8be51322dd6e471c021';
+const SCOPE_PACK_SHA='58e4993204df48b0c0f13323f29274edca52a6935187b844b72af4fc12e6e5cb';
+const SCOPED_TESTS=Object.freeze({
+ 'adapter.test.cjs':'2d0b909df232e1915ea37a4615998ceac84c3e8d78b9cbcc8135c6eb8012836e',
+ 'donor-boundary.test.cjs':'e0dc06bca0f1b04e7699a15dbd4c79a8fc49a634bcbd085f0cc7f1603894751f',
+ 'orchestrator.test.cjs':'80ff1d1e7810a0b90abaa3d26420d236116d3585d8c35cb241f3c58ee218af18'
+});
+const sha256=data=>crypto.createHash('sha256').update(data).digest('hex');
+function recoverScopedTest(original,p,expected){
+ if(!p||p.new||!Array.isArray(p.edits)||p.after!==expected||sha256(original)!==p.before)throw Error('Scope test preimage mismatch');
+ let bytes=original,previous=original.length;
+ for(const [start,end,insert] of [...p.edits].reverse()){
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start||end>previous||typeof insert!=='string')throw Error('Invalid scope test edit');
+  bytes=Buffer.concat([bytes.subarray(0,start),Buffer.from(insert,'base64'),bytes.subarray(end)]);previous=start;
+ }
+ if(sha256(bytes)!==expected)throw Error('Scope test postimage mismatch');
+ return bytes;
+}
+function extendLoader(composed){
+ let source=composed.toString('utf8');
+ const anchor='  return entries;\n}\n// Reviewer export';
+ const count="if (entries.length !== 69) throw Error('Credential scan requires exact combined review entries');";
+ if(source.split(anchor).length!==2||source.split(count).length!==2)throw Error('Recovered scope test loader anchor mismatch');
+ const insertion='  if (expected === EXPECTED) {\n    const recoveredScopeTests = '+JSON.stringify(SCOPED_TESTS)+';\n    for (const [name,digest] of Object.entries(recoveredScopeTests)) {\n      const data=fs.readFileSync(path.join(path.dirname(manifestPath),name+".txt"));\n      if(sha(data)!==digest || entries.some(e=>e[0]===name))throw Error("Recovered scope test checksum or layout mismatch: "+name);\n      entries.push([name,data]);\n    }\n  }\n';
+ source=source.replace(anchor,()=>insertion+anchor).replace(count,()=>count.replace('69','72'));
+ return Buffer.from(source,'utf8');
+}
+function stageRecoveredTests(zipPath,packed64,temp,env){
+ if(!path.isAbsolute(zipPath))throw Error('Absolute original review ZIP path required');
+ const real=fs.realpathSync(zipPath), st=fs.statSync(real);
+ if(!st.isFile()||st.size!==98435)throw Error('Original review ZIP identity mismatch');
+ const archive=fs.readFileSync(real);
+ if(sha256(archive)!==ZIP_SHA)throw Error('Original review ZIP identity mismatch');
+ const packed=Buffer.from(packed64.toString('utf8').trim(),'base64');
+ if(sha256(packed)!==SCOPE_PACK_SHA)throw Error('Scope delta identity mismatch');
+ const patches=JSON.parse(require('node:zlib').gunzipSync(packed,{maxOutputLength:1024*1024}));
+ const zip=path.join(temp,'original-pinned.zip');
+ fs.writeFileSync(zip,archive,{flag:'wx',mode:0o600});
+ try{
+  // Fixed, preinstalled Linux unzip; exact archive pin before reading any member.
+  // No general archive extraction; read only the three named root test entries.
+  const results=[];
+  for(const [name,digest] of Object.entries(SCOPED_TESTS)){
+   const original=cp.execFileSync('/usr/bin/unzip',['-p',zip,name],{cwd:temp,env,stdio:['ignore','pipe','ignore'],timeout:10000,maxBuffer:256*1024});
+   if(!Object.hasOwn(patches,name))throw Error('Scope delta test entry missing');
+   results.push([name,recoverScopedTest(original,patches[name],digest)]);
+  }
+  for(const [name,bytes] of results)fs.writeFileSync(path.join(temp,name+'.txt'),bytes,{flag:'wx',mode:0o600});
+ }finally{fs.rmSync(zip,{force:true});}
+}
+
 function main(args){
- const [mode,compiler,types]=args;
- if(!(mode==='--extract-review'&&args.length===1)&&!(mode==='--mock-test'&&args.length===3))throw Error('Usage: --extract-review OR --mock-test /absolute/tsc /absolute/@types');
+ const [mode,compiler,types,archive]=args;
+ if(!(mode==='--extract-review'&&args.length===2)&&!(mode==='--mock-test'&&args.length===4))throw Error('Usage: --extract-review /absolute/original.zip OR --mock-test /absolute/tsc /absolute/@types /absolute/original.zip');
+ const zipPath=mode==='--extract-review'?compiler:archive;
  const cwd=process.cwd();
  const resolved=mode==='--mock-test'?[compiler,types].map(x=>{if(!path.isAbsolute(x))throw Error('Absolute preinstalled tool path required');return fs.realpathSync(x);}):[];
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'aspire-expiry-combined-'));
@@ -33,7 +87,9 @@ function main(args){
   const env={PATH:process.env.PATH||'/usr/bin:/bin',HOME:temp,TMPDIR:temp,LANG:'C.UTF-8',TZ:'UTC',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'};
   const git=a=>cp.execFileSync('git',a,{cwd,env,stdio:['ignore','pipe','ignore'],timeout:15000,maxBuffer:16*1024*1024});
   const get=(ref,file)=>git(['show',ref+':'+file]);
-  const composed=compose(get(BASE,PREFIX+LOADER),get(DELTA,OVERLAY));
+  const expiryComposed=compose(get(BASE,PREFIX+LOADER),get(DELTA,OVERLAY));
+  const composed=extendLoader(expiryComposed);
+  stageRecoveredTests(zipPath,get(SCOPE_REF,PREFIX+'scope-delta.json.gz.b64'),temp,env);
   const manifest=get(BASE,PREFIX+MANIFEST);
   if(blob(manifest)!==PINS.manifest)throw Error('Pinned manifest mismatch');
   fs.writeFileSync(path.join(temp,MANIFEST),manifest,{flag:'wx',mode:0o600});
@@ -47,7 +103,7 @@ function main(args){
   }
   const entry=path.join(temp,'run-combined-review.cjs');
   fs.writeFileSync(entry,composed,{flag:'wx',mode:0o600});
-  console.log(JSON.stringify({reviewOnly:true,base:BASE,laterDiff:DELTA,loaderBlob:blob(composed),mode,sqlExecuted:false}));
+  console.log(JSON.stringify({reviewOnly:true,base:BASE,laterDiff:DELTA,expiryLoaderBlob:blob(expiryComposed),loaderBlob:blob(composed),scopeDelta:SCOPE_REF,recoveredScopeTests:3,mode,sqlExecuted:false}));
   const childArgs=mode==='--extract-review'?[entry,'--extract-review',path.join(temp,MANIFEST)]:[entry,path.join(temp,MANIFEST),...resolved];
   // Export directories must survive removal of the private input scratch.
   // The original loader creates its own private export under OS /tmp.
@@ -55,5 +111,5 @@ function main(args){
   if(child.error||child.status!==0)throw Error('Combined offline loader did not complete successfully');
  } finally{fs.rmSync(temp,{recursive:true,force:true});}
 }
-module.exports={blob,compose};
+module.exports={blob,compose,recoverScopedTest,extendLoader,stageRecoveredTests};
 if(require.main===module)main(process.argv.slice(2));
