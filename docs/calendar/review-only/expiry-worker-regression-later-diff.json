@@ -1,0 +1,74 @@
+{
+  "status": "REVIEW_ONLY_NOT_APPLIED_NOT_APPROVED",
+  "baseCommit": "1554ae047dbce3704f10228be6c7b28c5be97945",
+  "previousReviewHead": "de70aea5a102a1b0910b2c5ad9566a68c26b0ddc",
+  "priorOverlay": {
+    "commit": "8841e898989dc0835f5329ef52c88b71986e6082",
+    "blob": "798aebd61dd0562bc3bc7bdd3c0cb935326e1be5"
+  },
+  "originalReviewHeads": {
+    "19": "909e7647530a197f2f5fd9ddf43be003140bdeb9",
+    "45": "cf718120397fd7e88eddf7994920e6756563d197",
+    "48": "4241e8106c749e23ccb597cf24369c8e7b5e9653"
+  },
+  "composedRuntime": {
+    "path": "docs/calendar/review-only/dec3/stripe-test-settlement-pool.ts.txt",
+    "baseBlob": "33891a7def342bc3f2006ccf025a8c7f78aa63e2",
+    "rawExpiryPostBlob": "19f99dd47918d7cdef346bce672657c7934b6dd2",
+    "combinedLoaderPath": "docs/calendar/review-only/dec3/run-combined-review.cjs.txt",
+    "combinedLoaderBlob": "6150e4f77c6cb63e03854a61d94e6a4a1a2ba8b6",
+    "strictIndexEdits": [
+      {
+        "before": "if(rows.length!==1||r.active_role",
+        "after": "if(rows.length!==1||!r||r.active_role"
+      }
+    ],
+    "combinedPostBlob": "a08559c1a313a002641dc85e86555cb656c3fbc2",
+    "applicationOrder": "both verified orders identical; preserve strict indexed-row guard"
+  },
+  "testEdit": {
+    "path": "docs/calendar/review-only/dec3/settlement-pool.test.cjs.txt",
+    "baseBlob": "d221a3a6d0c5de91e09caa68396101b70cf7ebde",
+    "postBlob": "a45bae0a823b6e5fba01755309cd94f2f43d95df",
+    "replacements": [
+      {
+        "before": "test('trusted expiry scan advances past quarantine and wraps',async()=>{",
+        "after": "const us='select calendar_private.select_unstarted_review_expiry_page($1::uuid,$2::uuid[],$3,$4::uuid) as value';\nconst ue='select calendar_private.expire_unstarted_review_candidate($1::uuid,$2::uuid[],$3,$4::uuid) as value';\nconst ps='select calendar_private.select_scoped_test_expiry_page($1::uuid,$2::uuid[],$3,$4::uuid) as value';\nfunction expiryFixture(unstarted,pending,outcomes=new Map()){\n const calls=[],transactions=[];\n const db={async transaction(fn){const record={queries:0,state:'open'};transactions.push(record);try{const result=await fn({async query(sql,args){record.queries++;calls.push([sql,args]);assert.deepEqual(args.slice(0,3),[pilot.campaignId,pilot.participantIds,scope]);if(sql===us)return {rows:[{value:unstarted.shift()}]};if(sql===ps)return {rows:[{value:pending.shift()}]};assert.equal(sql,ue);const v=outcomes.get(args[3]);if(v instanceof Error)throw v;return {rows:[{value:v}]};}});record.state='committed';return result;}catch(e){record.state='rolledBack';throw e;}}};\n return {db,calls,transactions};\n}\ntest('later expiry overlay: independent cursors, false/throw/malformed results and independent rollback',async()=>{\n const f=expiryFixture([[id(1),id(2),id(3),id(4)],[id(5)],[]],[[item(11),item(12,'attached'),item(13),item(14)],[item(15)],[]],new Map([[id(1),true],[id(2),false],[id(3),Error('synthetic rollback')],[id(4),'true'],[id(5),true]]));\n const actions=[];const w=createReviewExpiryWorker(f.db,pilot,scope,async v=>{actions.push(v.reservationId);if(v.reservationId===id(11))throw Error('synthetic quarantine');},async v=>actions.push(v.reservationId));\n assert.deepEqual(await w.runPage(),{selected:4,reconciled:3,quarantined:1,wrapped:false,unstarted:{selected:4,expired:1,notReleased:3,wrapped:false},unstartedFailed:false});\n assert.deepEqual(await w.runPage(),{selected:1,reconciled:1,quarantined:0,wrapped:true,unstarted:{selected:1,expired:1,notReleased:0,wrapped:true},unstartedFailed:false});\n assert.deepEqual(await w.runPage(),{selected:0,reconciled:0,quarantined:0,wrapped:true,unstarted:{selected:0,expired:0,notReleased:0,wrapped:true},unstartedFailed:false});\n assert.deepEqual(f.calls.filter(c=>c[0]===us).map(c=>c[1][3]),[null,id(4),null]);\n assert.deepEqual(f.calls.filter(c=>c[0]===ps).map(c=>c[1][3]),[null,id(14),null]);\n assert.deepEqual(f.calls.filter(c=>c[0]===ue).map(c=>c[1][3]),[id(1),id(2),id(3),id(4),id(5)]);\n assert.deepEqual(actions,[id(11),id(12),id(13),id(14),id(15)]);\n assert.ok(f.transactions.every(t=>t.queries===1));assert.equal(f.transactions.filter(t=>t.state==='rolledBack').length,2);\n});\ntest('later expiry overlay: malformed unstarted page fails closed without suppressing pending reconciliation',async()=>{\n for(const bad of [[id(2),id(1)],[id(1),id(1)],[id(1),'not-a-uuid'],[id(1),id(2),id(3),id(4),id(5)],null,[{reservationId:id(1)}]]){\n  const f=expiryFixture([bad],[[item(11)]]);let reconciled=0;\n  const w=createReviewExpiryWorker(f.db,pilot,scope,async()=>{reconciled++;},async()=>{});\n  assert.deepEqual(await w.runPage(),{selected:1,reconciled:1,quarantined:0,wrapped:true,unstarted:null,unstartedFailed:true});\n  assert.equal(reconciled,1);assert.equal(f.calls.filter(c=>c[0]===ue).length,0);\n }\n});\ntest('later expiry overlay: malformed pending page still rejects; busy latch resets',async()=>{\n const f=expiryFixture([[],[]],[[{...item(11),participantId:id(99)}],[]]);let reconciled=0;\n const w=createReviewExpiryWorker(f.db,pilot,scope,async()=>{reconciled++;},async()=>{});\n await assert.rejects(w.runPage());assert.equal(reconciled,0);assert.equal(f.calls.filter(c=>c[0]===ue).length,0);\n const result=await w.runPage();assert.equal(result.unstartedFailed,false);assert.equal(result.selected,0);\n});\n\ntest('trusted expiry scan advances past quarantine and wraps',async()=>{"
+      },
+      {
+        "before": "calls.push([sql,args]);return {rows:[{value:pages.shift()}]};",
+        "after": "calls.push([sql,args]);if(sql===us)return {rows:[{value:[]}]};assert.equal(sql,ps);return {rows:[{value:pages.shift()}]};"
+      },
+      {
+        "before": "{selected:4,reconciled:3,quarantined:1,wrapped:false});",
+        "after": "{selected:4,reconciled:3,quarantined:1,wrapped:false,unstarted:{selected:0,expired:0,notReleased:0,wrapped:true},unstartedFailed:false});"
+      },
+      {
+        "before": "{selected:1,reconciled:1,quarantined:0,wrapped:true});",
+        "after": "{selected:1,reconciled:1,quarantined:0,wrapped:true,unstarted:{selected:0,expired:0,notReleased:0,wrapped:true},unstartedFailed:false});"
+      },
+      {
+        "before": "{selected:0,reconciled:0,quarantined:0,wrapped:true});",
+        "after": "{selected:0,reconciled:0,quarantined:0,wrapped:true,unstarted:{selected:0,expired:0,notReleased:0,wrapped:true},unstartedFailed:false});"
+      },
+      {
+        "before": "calls.map(c=>c[1]),[[pilot.campaignId",
+        "after": "calls.filter(c=>c[0]===ps).map(c=>c[1]),[[pilot.campaignId"
+      },
+      {
+        "before": "async query(){return {rows:[{value:[item(1),bad]}]};}",
+        "after": "async query(sql){if(sql===us)return {rows:[{value:[]}]};assert.equal(sql,ps);return {rows:[{value:[item(1),bad]}]};}"
+      }
+    ]
+  },
+  "localEvidence": {
+    "scope": "exact transformed worker excerpt by length and FNV-1a transfer check, manually supplied local interface stubs, strict TypeScript 5.8.3 with noUncheckedIndexedAccess, Node 22.16.0; no package installation or external service calls",
+    "excerptLength": 4126,
+    "excerptFnv1a": "1cc348d5",
+    "localExcerptSha256": "b09cfc5d1e7fe4fb74d45b49f52674d533d7a58e0c8b280530040e55a5e18e8f",
+    "localTestSha256": "528534aac9c8d8c8e047633fbdb3686826f849841a1dc62d92c723f8d7d9c2e3",
+    "newNodeTestsPassed": 3,
+    "newNodeTestsFailed": 0,
+    "limitations": "Actual worker excerpt and three new tests only. Existing full settlement suite, combined loader, SQL, PostgreSQL, Stripe and browser unexecuted; no active source or CI change. Rollback is simulated by transaction fixture, not PostgreSQL."
+  }
+}
