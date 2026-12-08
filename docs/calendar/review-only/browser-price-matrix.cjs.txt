@@ -1,0 +1,56 @@
+'use strict';
+// REVIEW ONLY. Run against the exact checksum-verified combined export's
+// compiled browser transport and pricing, using a synthetic fetch. No hosted IO.
+const assert=require('node:assert/strict');
+const {test}=require('node:test');
+const path=require('node:path');
+const dir=process.argv[2];
+if(!dir||!path.isAbsolute(dir))throw Error('Absolute compiled module directory required');
+const m=require(path.join(dir,'stripe-test-browser-calendar.js'));
+const pricing=require(path.join(dir,'pricing.js'));
+const origin='https://synthetic.example',route='/calendar/aspire-south';
+const cap=(kind,n)=>(kind==='link'?'aspl1_':'aspa1_')+Buffer.alloc(32,n).toString('base64url');
+const makeStore=()=>{const data=new Map();return {getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};};
+const days=pricing.allCalendarDays();
+const expectedDays=Array.from({length:31},(_,i)=>i+1);
+const json=value=>new Response(JSON.stringify(value),{status:200,headers:{'content-type':'application/json'}});
+let totalQuotes=0,totalDenials=0,totalJourneys=0,totalCalls=0;
+for(let player=1;player<=4;player++)for(let multiplier=1;multiplier<=5;multiplier++){
+ test(`synthetic player ${player}, ${multiplier}x: all 31 single-day prices and full scoped journey`,async()=>{
+  const link=cap('link',player),attempt=cap('attempt',player*10+multiplier),store=makeStore();
+  assert.deepEqual(days,expectedDays);assert.equal(pricing.CALENDAR_FULL_TOTAL_CENTS,49600);
+  for(const d of days){
+   const q=pricing.calendarImpactQuote([d],multiplier);
+   assert.equal(q.baseCents,d*100);assert.equal(q.additionalImpactCents,d*100*(multiplier-1));assert.equal(q.totalCents,d*100*multiplier);
+   const fact={status:'PAID',days:[d],multiplier,totalCents:q.totalCents};
+   assert.equal(m.parseReviewBrowserAttempt(fact).totalCents,q.totalCents);totalQuotes++;
+   assert.throws(()=>m.parseReviewBrowserAttempt({...fact,totalCents:q.totalCents+1}));totalDenials++;
+  }
+  const full=pricing.calendarImpactQuote(days,multiplier);assert.equal(full.totalCents,49600*multiplier);
+  const rewritten=[];const open=href=>m.openReviewCalendar(href,origin,store,p=>rewritten.push(p),()=>attempt);
+  const caps=open(origin+route+'#'+link);assert.equal(caps.returning,false);
+  assert.throws(()=>open(origin+route+'#'+cap('link',(player%4)+1)));
+  assert.throws(()=>open(origin+route+'?link='+link));
+  for(const lang of ['en','es']){const share=m.reviewCalendarShare(origin,link,lang);assert.equal(share.url,origin+route+'#'+link);assert(!share.url.includes(attempt));let invoked=0;await m.renderReviewCalendarQr({},origin,link,lang,async(_,url,options)=>{assert.equal(url,share.url);assert.deepEqual(options,{width:280,margin:4,errorCorrectionLevel:'M'});invoked++;});assert.equal(invoked,1);}
+  const terminal=multiplier===2?'EXPIRED':multiplier===3?'CANCELLED':'PAID';
+  let state='AVAILABLE',selection,abortOnce=player===1&&multiplier===1;
+  const request=async (url,opts)=>{
+   totalCalls++;assert.match(url,/^\/api\/calendar\/test\/(inventory|reserve|checkout|status)$/);assert.equal(opts.method,'POST');assert.equal(opts.credentials,'omit');assert.equal(opts.redirect,'error');assert.equal(opts.referrerPolicy,'no-referrer');assert.equal(opts.cache,'no-store');assert.equal(opts.mode,'same-origin');
+   const b=JSON.parse(opts.body);assert.equal(b.link,link);assert.equal(b.attempt,attempt);assert.deepEqual(Object.keys(b).sort(),url.endsWith('/reserve')?['attempt','link','selection']:['attempt','link']);
+   if(url.endsWith('/inventory')){const paid=state==='PAID';return json({mode:'supporter_choice',fixedMultiplier:null,days:days.map(day=>({day,state:paid?'PAID':'AVAILABLE',paidMultiplier:paid?multiplier:null})),sponsoredDayCount:paid?31:0,grossPaidBaseCents:paid?49600:0,grossPaidAdditionalImpactCents:paid?49600*(multiplier-1):0,grossPaidTotalCents:paid?full.totalCents:0,accounting:'gross-history-not-net'});}
+   if(url.endsWith('/reserve')){assert.deepEqual(b.selection.days,expectedDays);assert.equal(b.selection.multiplier,multiplier);if(selection)assert.deepEqual(b.selection,selection);selection=b.selection;state='HELD';if(abortOnce){abortOnce=false;throw Error('synthetic lost response');}return json({status:state,days,multiplier,totalCents:full.totalCents,expiresAt:'2030-01-01T00:00:00Z',replayed:player===1&&multiplier===1});}
+   if(url.endsWith('/checkout')){assert.equal(state,'HELD');state='CHECKOUT_PENDING';return json({url:'https://checkout.stripe.com/c/pay/cs_test_synthetic',expiresAtEpochSeconds:1893456000});}
+   assert.equal(state,'CHECKOUT_PENDING');state=terminal;return json({status:state,days,multiplier,totalCents:full.totalCents});
+  };
+  const client=m.createReviewBrowserCalendar(caps,request);assert.equal((await client.inventory()).grossPaidTotalCents,0);
+  const sel={days:[...days].reverse(),multiplier,supporterName:'Synthetic',supporterEmail:'synthetic@example.invalid'};
+  m.markReviewCalendarAttemptStarted(store,caps);
+  if(abortOnce){await assert.rejects(client.reserve(sel));const before=totalCalls;await assert.rejects(client.reserve({...sel,days:[1]}));assert.equal(totalCalls,before);}
+  assert.equal((await client.reserve(sel)).status,'HELD');assert.match((await client.checkout()).url,/cs_test_/);
+  assert.equal((await client.inventory()).grossPaidTotalCents,0);
+  const returned=open(origin+route+(terminal==='CANCELLED'?'?checkout=cancelled':'?checkout=verifying'));
+  assert.equal(returned.returning,true);assert.equal(returned.attempt,attempt);assert.equal(m.reviewCalendarAttemptStarted(store,returned),true);
+  const resumed=m.createReviewBrowserCalendar(returned,request);assert.equal((await resumed.status()).status,terminal);const inventory=await resumed.inventory();assert.equal(inventory.grossPaidTotalCents,terminal==='PAID'?full.totalCents:0);assert.equal(inventory.sponsoredDayCount,terminal==='PAID'?31:0);assert.deepEqual(rewritten,[route,route]);totalJourneys++;
+ });
+}
+test('matrix accounting',()=>{assert.equal(totalJourneys,20);assert.equal(totalQuotes,620);assert.equal(totalDenials,620);assert.equal(totalCalls,121);console.log(JSON.stringify({journeys:totalJourneys,priceChecks:totalQuotes,tamperedPriceDenials:totalDenials,mockRequests:totalCalls}));});
