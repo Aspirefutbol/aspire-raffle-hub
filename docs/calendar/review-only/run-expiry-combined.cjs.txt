@@ -1,0 +1,59 @@
+'use strict';
+// REVIEW ONLY: execute on an OS-network-isolated synthetic machine with preinstalled tools.
+// No installation, SQL execution, provider access, route mounting or deployment.
+const fs=require('node:fs'), os=require('node:os'), path=require('node:path');
+const crypto=require('node:crypto'), cp=require('node:child_process');
+const BASE='1554ae047dbce3704f10228be6c7b28c5be97945';
+const DELTA='3c71b0a66863f28c4dff7efb8e4c3a50b4b21821';
+const PREFIX='docs/calendar/review-only/dec3/';
+const LOADER='run-combined-review.cjs.txt';
+const MANIFEST='combined-source-candidate.json';
+const OVERLAY='docs/calendar/review-only/expiry-combined-loader-later-diff.json';
+const PINS=Object.freeze({before:'6150e4f77c6cb63e03854a61d94e6a4a1a2ba8b6',delta:'df2b25c47a947aa782f9c5572ee582a598ff51a4',after:'1eda01025ecc1320ad90a5023ca4654f75b947e4',manifest:'e4fdd18aa7a8ee8a6289255ade50836270533579'});
+function blob(data){return crypto.createHash('sha1').update(Buffer.from('blob '+data.length+'\0')).update(data).digest('hex');}
+function compose(before,delta,pins=PINS){
+ if(blob(before)!==pins.before||blob(delta)!==pins.delta)throw Error('Pinned source identity mismatch');
+ const d=JSON.parse(delta.toString('utf8'));
+ if(d.status!=='REVIEW_ONLY_NOT_APPLIED_NOT_APPROVED'||d.baseCommit!==BASE||d.loader?.path!==PREFIX+LOADER||d.loader.baseBlob!==pins.before||d.loader.postBlob!==pins.after||d.loader.replacements?.length!==1)throw Error('Overlay identity mismatch');
+ const {before:anchor,after}=d.loader.replacements[0];
+ if(typeof anchor!=='string'||!anchor||typeof after!=='string')throw Error('Invalid overlay replacement');
+ const source=before.toString('utf8');
+ if(source.split(anchor).length!==2)throw Error('Overlay anchor mismatch');
+ const result=Buffer.from(source.replace(anchor,()=>after),'utf8');
+ if(blob(result)!==pins.after)throw Error('Composed loader identity mismatch');
+ return result;
+}
+function main(args){
+ const [mode,compiler,types]=args;
+ if(!(mode==='--extract-review'&&args.length===1)&&!(mode==='--mock-test'&&args.length===3))throw Error('Usage: --extract-review OR --mock-test /absolute/tsc /absolute/@types');
+ const cwd=process.cwd();
+ const resolved=mode==='--mock-test'?[compiler,types].map(x=>{if(!path.isAbsolute(x))throw Error('Absolute preinstalled tool path required');return fs.realpathSync(x);}):[];
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),'aspire-expiry-combined-'));
+ try{
+  const env={PATH:process.env.PATH||'/usr/bin:/bin',HOME:temp,TMPDIR:temp,LANG:'C.UTF-8',TZ:'UTC',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_OPTIONAL_LOCKS:'0',GIT_NO_REPLACE_OBJECTS:'1',GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'};
+  const git=a=>cp.execFileSync('git',a,{cwd,env,stdio:['ignore','pipe','ignore'],timeout:15000,maxBuffer:16*1024*1024});
+  const get=(ref,file)=>git(['show',ref+':'+file]);
+  const composed=compose(get(BASE,PREFIX+LOADER),get(DELTA,OVERLAY));
+  const manifest=get(BASE,PREFIX+MANIFEST);
+  if(blob(manifest)!==PINS.manifest)throw Error('Pinned manifest mismatch');
+  fs.writeFileSync(path.join(temp,MANIFEST),manifest,{flag:'wx',mode:0o600});
+  // Only plain named text sidecars from the immutable frozen Git tree. The
+  // composed loader independently verifies every required sidecar checksum.
+  const names=git(['ls-tree','-z','--name-only',BASE+':'+PREFIX.slice(0,-1)]).toString('utf8').split('\0').filter(Boolean);
+  for(const name of names){
+   if(name===LOADER||!name.endsWith('.txt'))continue;
+   if(!/^[a-zA-Z0-9_.-]+\.txt$/.test(name)||name.includes('..'))throw Error('Unsafe sidecar name');
+   fs.writeFileSync(path.join(temp,name),get(BASE,PREFIX+name),{flag:'wx',mode:0o600});
+  }
+  const entry=path.join(temp,'run-combined-review.cjs');
+  fs.writeFileSync(entry,composed,{flag:'wx',mode:0o600});
+  console.log(JSON.stringify({reviewOnly:true,base:BASE,laterDiff:DELTA,loaderBlob:blob(composed),mode,sqlExecuted:false}));
+  const childArgs=mode==='--extract-review'?[entry,'--extract-review',path.join(temp,MANIFEST)]:[entry,path.join(temp,MANIFEST),...resolved];
+  // Export directories must survive removal of the private input scratch.
+  // The original loader creates its own private export under OS /tmp.
+  const child=cp.spawnSync(process.execPath,childArgs,{cwd:temp,env:{...env,TMPDIR:os.tmpdir()},stdio:'inherit',timeout:300000});
+  if(child.error||child.status!==0)throw Error('Combined offline loader did not complete successfully');
+ } finally{fs.rmSync(temp,{recursive:true,force:true});}
+}
+module.exports={blob,compose};
+if(require.main===module)main(process.argv.slice(2));
