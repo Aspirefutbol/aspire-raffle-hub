@@ -1,0 +1,14 @@
+const assert=require('node:assert/strict'),{blob,compose}=require('./run-expiry-combined.cjs');
+const {test}=require('node:test');
+const BASE='1554ae047dbce3704f10228be6c7b28c5be97945';
+function fixture(source='x ANCHOR y',anchor='ANCHOR',after='$$literal $&'){
+ const b=Buffer.from(source),a=Buffer.from(source.replace(anchor,()=>after));
+ const pins={before:blob(b),after:blob(a)};
+ const d={status:'REVIEW_ONLY_NOT_APPLIED_NOT_APPROVED',baseCommit:BASE,loader:{path:'docs/calendar/review-only/dec3/run-combined-review.cjs.txt',baseBlob:pins.before,postBlob:pins.after,replacements:[{before:anchor,after}]}};
+ const delta=Buffer.from(JSON.stringify(d));pins.delta=blob(delta);return {b,delta,pins,a,d};
+}
+test('literal replacement and postimage',()=>{const f=fixture();assert.deepEqual(compose(f.b,f.delta,f.pins),f.a);assert.match(f.a.toString(),/\$\$literal \$&/);});
+test('source or delta tamper',()=>{const f=fixture();assert.throws(()=>compose(Buffer.from('changed'),f.delta,f.pins),/Pinned source/);assert.throws(()=>compose(f.b,Buffer.concat([f.delta,Buffer.from(' ')]),f.pins),/Pinned source/);});
+test('missing and duplicate anchors',()=>{for(const s of ['nothing','ANCHOR ANCHOR']){const f=fixture(s);assert.throws(()=>compose(f.b,f.delta,f.pins),/anchor mismatch/);}});
+test('wrong status or base',()=>{for(const patch of [{status:'APPROVED'},{baseCommit:'x'}]){const f=fixture();const d=Buffer.from(JSON.stringify({...f.d,...patch}));assert.throws(()=>compose(f.b,d,{...f.pins,delta:blob(d)}),/Overlay identity/);}});
+test('wrong composed postimage',()=>{const f=fixture();const after='0'.repeat(40);f.d.loader.postBlob=after;const d=Buffer.from(JSON.stringify(f.d));assert.throws(()=>compose(f.b,d,{...f.pins,delta:blob(d),after}),/Composed loader/);});
